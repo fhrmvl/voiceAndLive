@@ -47,3 +47,15 @@ class Settings:
     # 화자 분리(Issue #6): embedding(기본, 토큰 불필요) · pyannote(무료 HF 토큰 필요)
     diarization: str = os.environ.get("VT_DIARIZATION", "embedding")
     hf_token: str = os.environ.get("HF_TOKEN", "")
+    # 번역(Issue #9): nllb(기본, 로컬 모델) · libretranslate(자체 호스팅) · none
+    translator: str = os.environ.get("VT_TRANSLATOR", "nllb")
+    translate_model: str = os.environ.get("VT_TRANSLATE_MODEL", "facebook/nllb-200-distilled-600M")
+    translate_url: str = os.environ.get("VT_TRANSLATE_URL", "http://127.0.0.1:5000")
+    translate_timeout: float = float(os.environ.get("VT_TRANSLATE_TIMEOUT", "30"))
+    # 참이면 모델을 로컬 캐시에서만 읽는다(외부 연결 0건).
+    translate_offline: bool = os.environ.get("VT_TRANSLATE_OFFLINE", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }

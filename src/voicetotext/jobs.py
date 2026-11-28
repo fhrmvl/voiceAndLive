@@ -34,6 +34,8 @@ class Job:
     segments: list[dict] = field(default_factory=list)
     speaker_labels: dict[str, str] = field(default_factory=dict)
     diarization: dict = field(default_factory=dict)
+    # 번역 결과 — 대상 언어 코드 → Translation.as_dict() (Issue #9)
+    translations: dict[str, dict] = field(default_factory=dict)
     error: str = ""
     duration_seconds: float = 0.0
     created_at: float = field(default_factory=time.time)

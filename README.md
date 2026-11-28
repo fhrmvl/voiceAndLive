@@ -41,6 +41,8 @@ curl http://127.0.0.1:8000/jobs/<id>/transcript
 | `GET` | `/jobs/{id}/speakers` | 화자 목록과 표시 이름 |
 | `PATCH` | `/jobs/{id}/speakers` | 화자 표시 이름 바꾸기 (`{"labels": {"화자1": "김민수"}}`) |
 | `GET` | `/jobs/{id}/export/{fmt}` | 전사 결과 내려받기 — `srt`·`vtt`·`txt`·`json` |
+| `POST` | `/jobs/{id}/translate` | 세그먼트 번역 (`{"target": "en"}`) |
+| `GET` | `/jobs/{id}/translation/{lang}` | 이미 만든 번역 다시 보기 |
 | `WS` | `/stream` | 마이크 오디오 실시간 전사 |
 | `GET` | `/sessions/{id}/transcript` | 스트리밍 세션의 확정 전사문 |
 
@@ -120,6 +122,44 @@ curl -OJ http://127.0.0.1:8000/jobs/<id>/export/srt
 - 지원하지 않는 형식은 `415`, 아직 진행 중이면 `409`.
 - 시각은 반올림해 3자리까지 쓴다(59.999초 → `00:00:59,999`). 세그먼트가 비었는데 전사문이
   있으면 전사문으로 대체 세그먼트를 만들어 빈 파일을 내보내지 않는다.
+
+## 번역
+
+전사 결과를 다른 언어로 번역해 **세그먼트마다 원문과 번역문을 나란히** 준다. 타임스탬프는
+원문 그대로라 자막·편집 기능과 바로 이어진다.
+
+```bash
+curl -X POST http://127.0.0.1:8000/jobs/<id>/translate \
+  -H 'content-type: application/json' -d '{"target": "en"}'
+```
+
+```json
+{
+  "id": "…", "source_language": "ko", "target_language": "en", "translator": "nllb",
+  "segments": [
+    {"start": 0.03, "end": 2.14, "text": "안녕하세요…", "translated_text": "Hello…", "speaker_name": "민수"}
+  ]
+}
+```
+
+- `source`를 비우면 전사에서 검출한 언어를 쓴다. 원문 언어를 모르면 `503`으로 거절한다
+  (엉뚱한 언어로 번역해 결과를 망치지 않는다).
+- 지원 언어는 전사와 같은 **ko·en·ja·zh**다. 그 밖의 언어는 `422`.
+- `GET /jobs/{id}/translation/{lang}`으로 이미 만든 번역을 다시 받는다(없으면 `404`).
+
+### 번역기 두 가지 (둘 다 무료)
+
+| `VT_TRANSLATOR` | 방식 | 준비 |
+|---|---|---|
+| `nllb`(기본) | Meta NLLB-200 `distilled-600M`을 로컬에서 실행 | `pip install -e '.[translate]'`, 첫 실행 때 모델 내려받기 |
+| `libretranslate` | 직접 띄운 LibreTranslate에 HTTP로 요청 | `docker run -p 5000:5000 libretranslate/libretranslate --load-only ko,en` |
+
+- 설정만 바꾸면 교체된다(`VT_TRANSLATOR`, `VT_TRANSLATE_MODEL`, `VT_TRANSLATE_URL`).
+- `VT_TRANSLATE_OFFLINE=1`이면 모델을 로컬 캐시에서만 읽는다. transformers가 `.bin` 가중치를
+  읽을 때 safetensors 변환 PR을 만들려고 백그라운드로 HF에 붙는 것을 함께 막는다
+  (`DISABLE_SAFETENSORS_CONVERSION`) — 이걸 빠뜨리면 "외부 연결 0건"이 깨진다.
+- 같은 언어를 원문·대상으로 주면 모델을 돌리지 않고 `409`로 알린다.
+- 상세 검증: `docs/verification-issue-9.md`.
 
 ## 단어 타임스탬프
 
