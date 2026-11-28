@@ -34,6 +34,30 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
     def health() -> dict:
         return {"status": "ok", "engine_configured": settings.engine}
 
+    @app.get("/capabilities")
+    def capabilities() -> dict:
+        """쓸 수 있는 엔진·장치와 모델 등급별 디스크 사용량."""
+        from .devices import detect_devices
+        from .engine import ENGINES
+        from .models import model_tiers
+
+        return {
+            "engines": [
+                {"name": name, "configured": name == settings.engine} for name in ENGINES
+            ],
+            "requested_device": settings.device,
+            "devices": [
+                {
+                    "name": d.name,
+                    "available": d.available,
+                    "reason": d.reason,
+                }
+                for d in detect_devices()
+            ],
+            "model_tiers": [t.as_dict() for t in model_tiers(settings.engine)],
+            "offline_processing": True,
+        }
+
     @app.post("/jobs", status_code=202)
     async def create_job(file: Annotated[UploadFile, File(description="오디오·영상 파일")]):
         filename = file.filename or ""

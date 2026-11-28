@@ -17,7 +17,8 @@ def _int(name: str, default: int) -> int:
 class Settings:
     """실행 설정.
 
-    engine: ``faster-whisper``(기본) 또는 ``whisper.cpp``. 둘 다 무료·로컬 실행이다.
+    engine: ``faster-whisper``(기본)·``openai-whisper``·``whisper.cpp``. 모두 무료·로컬 실행이다.
+    device: ``auto``(기본) 또는 ``cpu``·``cuda``·``metal``·``vulkan``.
     model_size: faster-whisper 모델 크기(tiny/base/small/medium/large-v3).
     chunk_seconds: 한 번에 전사할 구간 길이(초). 긴 파일은 이 길이로 나눈다.
     max_upload_bytes: 업로드 상한(기본 2 GiB).
@@ -25,7 +26,9 @@ class Settings:
     """
 
     engine: str = os.environ.get("VT_ENGINE", "faster-whisper")
+    device: str = os.environ.get("VT_DEVICE", "auto")
     model_size: str = os.environ.get("VT_MODEL_SIZE", "tiny")
+    download_root: str = os.environ.get("VT_MODEL_DOWNLOAD_ROOT", "")
     whisper_cpp_bin: str = os.environ.get("VT_WHISPER_CPP_BIN", "whisper-cli")
     whisper_cpp_model: str = os.environ.get("VT_WHISPER_CPP_MODEL", "")
     chunk_seconds: int = _int("VT_CHUNK_SECONDS", 300)
