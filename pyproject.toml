@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "voicetotext"
+version = "0.1.0"
+description = "무료·로컬 음성전사 웹 서비스"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.30",
+  "python-multipart>=0.0.9",
+]
+
+[project.optional-dependencies]
+whisper = ["faster-whisper>=1.0.3"]
+dev = ["pytest>=8", "httpx>=0.27"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["slow: 실제 엔진·오디오로 도는 검증(기본 실행에서 제외하려면 -m 'not slow')"]

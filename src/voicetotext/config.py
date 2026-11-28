@@ -1,0 +1,34 @@
+"""설정값 — 모두 환경변수로 덮을 수 있고 기본값은 유료 API를 쓰지 않는다."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+
+
+def _int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return int(raw)
+
+
+@dataclass(frozen=True)
+class Settings:
+    """실행 설정.
+
+    engine: ``faster-whisper``(기본) 또는 ``whisper.cpp``. 둘 다 무료·로컬 실행이다.
+    model_size: faster-whisper 모델 크기(tiny/base/small/medium/large-v3).
+    chunk_seconds: 한 번에 전사할 구간 길이(초). 긴 파일은 이 길이로 나눈다.
+    max_upload_bytes: 업로드 상한(기본 2 GiB).
+    work_dir: 업로드·구간 파일을 두는 임시 폴더 상위 경로.
+    """
+
+    engine: str = os.environ.get("VT_ENGINE", "faster-whisper")
+    model_size: str = os.environ.get("VT_MODEL_SIZE", "tiny")
+    whisper_cpp_bin: str = os.environ.get("VT_WHISPER_CPP_BIN", "whisper-cli")
+    whisper_cpp_model: str = os.environ.get("VT_WHISPER_CPP_MODEL", "")
+    chunk_seconds: int = _int("VT_CHUNK_SECONDS", 300)
+    max_upload_bytes: int = _int("VT_MAX_UPLOAD_BYTES", 2 * 1024 * 1024 * 1024)
+    work_dir: str = os.environ.get("VT_WORK_DIR", "/tmp/voicetotext")
+    sample_rate: int = 16_000

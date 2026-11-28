@@ -1,2 +1,3 @@
 include:
   - local: .gitlab/ci/workflow.yml
+  - local: .gitlab/ci/voice.yml
