@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>voicetotext — 음성전사</title>
+<style>
+  :root { color-scheme: light dark; --line: #8884; --accent: #2a6df4; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.5 system-ui, -apple-system, "Apple SD Gothic Neo", sans-serif; }
+  main { max-width: 720px; margin: 0 auto; padding: 40px 20px 80px; }
+  h1 { font-size: 22px; margin: 0 0 6px; }
+  p.lead { color: #888; margin: 0 0 28px; }
+  form { border: 1px dashed var(--line); border-radius: 12px; padding: 20px; }
+  label { display: block; font-weight: 600; margin-bottom: 6px; }
+  input[type=file] { width: 100%; margin-bottom: 16px; }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; }
+  .row > div { flex: 1 1 160px; }
+  select, input[type=number] { width: 100%; padding: 7px 8px; border: 1px solid var(--line);
+    border-radius: 8px; background: transparent; color: inherit; font: inherit; margin-bottom: 16px; }
+  button { font: inherit; padding: 9px 18px; border-radius: 9px; border: 1px solid var(--accent);
+    background: var(--accent); color: #fff; cursor: pointer; }
+  button:disabled { opacity: .55; cursor: default; }
+  #status { margin-top: 20px; min-height: 24px; }
+  progress { width: 100%; height: 8px; margin-top: 8px; }
+  .link { display: inline-block; margin-top: 10px; color: var(--accent); }
+  .note { color: #888; font-size: 13px; margin-top: 24px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>음성전사</h1>
+  <p class="lead">오디오·영상 파일을 올리면 전사하고, 파형 위에서 문장을 고칠 수 있습니다. 모든 처리는 이 컴퓨터에서 이뤄집니다.</p>
+
+  <form id="upload">
+    <label for="file">파일</label>
+    <input id="file" name="file" type="file" accept="audio/*,video/*" required>
+    <div class="row">
+      <div>
+        <label for="language">언어</label>
+        <select id="language" name="language">
+          <option value="">자동 검출</option>
+          <option value="ko">한국어</option>
+          <option value="en">영어</option>
+          <option value="ja">일본어</option>
+          <option value="zh">중국어</option>
+        </select>
+      </div>
+      <div>
+        <label for="num_speakers">화자 수</label>
+        <input id="num_speakers" name="num_speakers" type="number" min="1" max="8" placeholder="자동">
+      </div>
+    </div>
+    <button id="submit" type="submit">전사 시작</button>
+  </form>
+
+  <div id="status" role="status" aria-live="polite"></div>
+  <p class="note">지원 형식: mp3·wav·m4a·flac·ogg·webm·mp4·mkv·mov·avi·m4v</p>
+</main>
+<script>
+const form = document.getElementById('upload');
+const status = document.getElementById('status');
+const submit = document.getElementById('submit');
+
+function say(text, link) {
+  status.textContent = '';
+  status.append(document.createTextNode(text));
+  if (link) {
+    const a = document.createElement('a');
+    a.className = 'link';
+    a.href = link;
+    a.textContent = '편집 화면 열기 →';
+    status.append(document.createElement('br'), a);
+  }
+}
+
+form.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const file = document.getElementById('file').files[0];
+  if (!file) return;
+  const data = new FormData();
+  data.append('file', file);
+  const language = document.getElementById('language').value;
+  const speakers = document.getElementById('num_speakers').value;
+  if (language) data.append('language', language);
+  if (speakers) data.append('num_speakers', speakers);
+
+  submit.disabled = true;
+  say('올리는 중…');
+  let job;
+  try {
+    const response = await fetch('/jobs', { method: 'POST', body: data });
+    job = await response.json();
+    if (!response.ok) throw new Error(job.detail || '업로드에 실패했습니다');
+  } catch (error) {
+    say(error.message);
+    submit.disabled = false;
+    return;
+  }
+
+  const bar = document.createElement('progress');
+  bar.max = 100;
+  bar.value = 0;
+  status.append(bar);
+  const poll = async () => {
+    const info = await (await fetch(`/jobs/${job.id}`)).json().catch(() => null);
+    if (!info) { setTimeout(poll, 1000); return; }
+    bar.value = info.progress || 0;
+    if (info.state === 'done') {
+      say('전사가 끝났습니다.', `/editor/${job.id}`);
+      submit.disabled = false;
+      return;
+    }
+    if (info.state === 'failed') {
+      say(`전사에 실패했습니다: ${info.error || ''}`);
+      submit.disabled = false;
+      return;
+    }
+    say(`전사 중… ${info.progress || 0}%`);
+    setTimeout(poll, 800);
+  };
+  poll();
+});
+</script>
+</body>
+</html>

@@ -43,6 +43,10 @@ curl http://127.0.0.1:8000/jobs/<id>/transcript
 | `GET` | `/jobs/{id}/export/{fmt}` | 전사 결과 내려받기 — `srt`·`vtt`·`txt`·`json` |
 | `POST` | `/jobs/{id}/translate` | 세그먼트 번역 (`{"target": "en"}`) |
 | `GET` | `/jobs/{id}/translation/{lang}` | 이미 만든 번역 다시 보기 |
+| `GET` | `/jobs/{id}/edit` | 편집 화면용 세그먼트·파형·오디오 URL |
+| `POST` | `/jobs/{id}/edit` | 편집 한 단계 — `text`·`split`·`merge`·`delete`·`undo`·`redo` |
+| `GET` | `/jobs/{id}/audio` | 재생용 오디오 (`Range` 지원) |
+| `GET` | `/editor/{id}` | 브라우저 편집 화면 |
 | `WS` | `/stream` | 마이크 오디오 실시간 전사 |
 | `GET` | `/sessions/{id}/transcript` | 스트리밍 세션의 확정 전사문 |
 
@@ -161,6 +165,34 @@ curl -X POST http://127.0.0.1:8000/jobs/<id>/translate \
 - 같은 언어를 원문·대상으로 주면 모델을 돌리지 않고 `409`로 알린다.
 - 상세 검증: `docs/verification-issue-9.md`.
 
+## 편집기
+
+브라우저에서 파형을 보면서 문장을 고친다. `http://127.0.0.1:8000/editor/<id>` (첫 화면 `/`에서도 들어간다).
+
+- 파형·문장 구간·재생선이 **같은 시간축**에 놓인다. 문장 시각을 누르면 그 지점부터 재생된다
+  (키보드 `Tab` + `Enter`도 된다).
+- 문장은 그 자리에서 고치면 자동 저장된다(0.6초 뒤). `나누기`는 재생 위치에서, `합치기`·`삭제`는
+  문장 옆 버튼으로 한다.
+- `되돌리기`·`다시하기`(`Ctrl+Z` / `Ctrl+Shift+Z`)가 동작한다.
+- 저장된 편집본은 새로고침·서버 재시작 뒤에도 남고, 내보내기·번역도 **편집한 문장**을 쓴다.
+
+```bash
+curl http://127.0.0.1:8000/jobs/<id>/edit          # 세그먼트·파형·can_undo
+curl -X POST http://127.0.0.1:8000/jobs/<id>/edit -H 'content-type: application/json' \
+  -d '{"operation": "text", "index": 0, "text": "고친 문장"}'
+```
+
+| `operation` | 본문 |
+|---|---|
+| `text` | `index`, `text` |
+| `split` | `index`, `at`(초). 재생 위치를 넘기지 않으면 `422` |
+| `merge` | `index` — 다음 문장과 합친다 |
+| `delete` | `index` |
+| `undo` / `redo` | 없음 |
+
+편집 결과와 재생용 오디오는 작업 폴더와 별개인 `VT_DATA_DIR/<job_id>/`에 둔다(작업 폴더는
+전사가 끝나면 지워진다). 상세 검증: `docs/verification-issue-10.md`.
+
 ## 단어 타임스탬프
 
 `/jobs/{id}/transcript`는 `text`와 함께 `words`를 준다. 시각은 초 단위이고 파일 시작 기준이다.
@@ -224,6 +256,11 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 | `VT_CHUNK_SECONDS` | `300` | 구간 분할 길이(초) |
 | `VT_MAX_UPLOAD_BYTES` | `2147483648` | 업로드 상한(2 GiB) |
 | `VT_WORK_DIR` | `/tmp/voicetotext` | 작업 폴더 상위 경로 |
+| `VT_DATA_DIR` | `/tmp/voicetotext-data` | 편집 결과·재생용 오디오를 남기는 곳(지우지 않음) |
+| `VT_TRANSLATOR` | `nllb` | `nllb`·`libretranslate` |
+| `VT_TRANSLATE_MODEL` | `facebook/nllb-200-distilled-600M` | NLLB 모델 이름·경로 |
+| `VT_TRANSLATE_URL` | `http://127.0.0.1:5000` | LibreTranslate 주소 |
+| `VT_TRANSLATE_OFFLINE` | `1` | 로컬 캐시만 쓰고 외부 연결을 하지 않는다 |
 | `VT_VAD` | `silero` | `silero` 또는 `energy`(의존성 없음) |
 | `VT_STREAM_SILENCE_MS` | `1000` | 이만큼 조용하면 발화를 확정한다 |
 | `VT_LANGUAGE_THRESHOLD` | `0.5` | 검출 신뢰도가 이보다 낮으면 `low_confidence` |
@@ -244,9 +281,11 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 실제 엔진 검증은 `docs/verification-issue-4.md`(파일 전사), `docs/verification-issue-5.md`(실시간),
 `docs/verification-issue-15.md`(엔진 3종·장치 감지·오프라인), `docs/verification-issue-7.md`
 (단어 타임스탬프·경계 보정), `docs/verification-issue-8.md`(다국어·언어 검출),
-`docs/verification-issue-6.md`(화자 구분), `docs/verification-issue-11.md`(내보내기)에 결과를 남겼다.
+`docs/verification-issue-6.md`(화자 구분), `docs/verification-issue-11.md`(내보내기),
+`docs/verification-issue-9.md`(번역), `docs/verification-issue-10.md`(편집기)에 결과를 남겼다.
+편집기는 실제 Chromium으로 화면까지 확인한다(파형 픽셀 검사, 클릭 → 재생 위치, 되돌리기).
 
 ## 범위
 
 이 단계는 파일 전사(#4), 실시간 마이크(#5), 엔진·장치 선택(#15), 단어 타임스탬프(#7),
-다국어·언어 자동 검출(#8), 화자 구분(#6), 내보내기(#11)를 다룬다.
+다국어·언어 자동 검출(#8), 화자 구분(#6), 내보내기(#11), 번역(#9), 편집기(#10)를 다룬다.

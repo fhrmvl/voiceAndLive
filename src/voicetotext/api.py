@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Annotated
 
 from fastapi import (
@@ -13,12 +14,12 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from .config import Settings
 from .engine import Engine, build_engine
-from .jobs import JobStore, run_job_async
+from .jobs import Job, JobStore, run_job_async
 from .language import UnsupportedLanguage, language_name, normalize_language, supported_languages
 from .media import MediaError, check_supported, extension_of
 from .stream import SessionStore, StreamTranscriber
@@ -52,10 +53,78 @@ class TranslationRequest(BaseModel):
     )
 
 
+class EditRequest(BaseModel):
+    """편집 한 단계(Issue #10).
+
+    ``operation``은 ``text``·``split``·``merge``·``delete``·``undo``·``redo``다.
+    ``text``는 본문 수정, ``split``은 ``at``(초)에서 나눈다. ``merge``와 ``delete``는
+    ``index`` 세그먼트를 기준으로 한다.
+    """
+
+    operation: str = Field(
+        ...,
+        description="text·split·merge·delete·undo·redo",
+    )
+    index: int | None = Field(default=None, description="대상 세그먼트 번호(0부터)")
+    text: str | None = Field(default=None, description="바꿀 본문(operation=text)")
+    at: float | None = Field(default=None, description="나눌 시각(초, operation=split)")
+
+
 def _sha256(text: str) -> str:
     import hashlib
 
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _fallback_segments(job) -> list[dict]:
+    """세그먼트가 비어 있으면 전사문 한 덩어리로 만든다(Issue #10).
+
+    엔진이 단어 시각을 못 준 작업도 편집할 수 있어야 한다 — 빈 화면을 주지 않는다.
+    """
+    text = str(getattr(job, "transcript", "") or "").strip()
+    if not text:
+        return []
+    return [
+        {
+            "start": 0.0,
+            "end": float(getattr(job, "duration_seconds", 0.0) or 0.0),
+            "text": text,
+        }
+    ]
+
+
+def _done_job_or_error(store, job_id: str):
+    """완료된 작업이면 Job, 아니면 그대로 돌려줄 오류 응답."""
+    job = store.get(job_id)
+    if job is None:
+        return JSONResponse(status_code=404, content={"detail": "그런 작업이 없습니다."})
+    if job.state == "failed":
+        return JSONResponse(
+            status_code=409, content={"id": job.id, "state": job.state, "error": job.error}
+        )
+    if job.state != "done":
+        return JSONResponse(
+            status_code=409,
+            content={"id": job.id, "state": job.state, "progress": job.progress},
+        )
+    assert isinstance(job, Job)
+    return job
+
+
+def _editor_for(app, job_id: str, segments: list[dict]):
+    """작업별 편집 이력(되돌리기)을 메모리에 유지한다(Issue #10 AC-3).
+
+    이력은 프로세스 안에만 둔다. 서버가 다시 뜨면 저장된 세그먼트에서 새로
+    시작하고, 그 전의 되돌리기는 사라진다 — 저장된 결과 자체는 남는다.
+    """
+    from .edit import Editor
+
+    editors = app.state.editors
+    editor = editors.get(job_id)
+    if editor is None:
+        editor = Editor(segments)
+        editors[job_id] = editor
+    return editor
 
 
 def _readable(job) -> str:
@@ -77,6 +146,8 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
     sessions = SessionStore()
     app.state.sessions = sessions
     app.state.store = store
+    # 작업별 편집 이력(Issue #10 AC-3) — 프로세스 안에서만 산다.
+    app.state.editors = {}
 
     def get_engine() -> Engine:
         # 엔진은 첫 전사 때 만들고 재사용한다(모델 로딩이 비싸다).
@@ -88,6 +159,13 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
     @app.get("/health")
     def health() -> dict:
         return {"status": "ok", "engine_configured": settings.engine}
+
+    @app.get("/", response_class=HTMLResponse)
+    def index_page():
+        """업로드·편집으로 들어가는 첫 화면."""
+        from .web import page
+
+        return page("index.html")
 
     @app.get("/capabilities")
     def capabilities() -> dict:
@@ -319,6 +397,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         화자 라벨을 바꿨으면 자막에도 그 이름이 쓰인다(AC-4). 같은 작업은 같은
         바이트를 돌려준다(AC-3) — 내려받은 파일을 그대로 비교할 수 있다.
         """
+        from .edits import edited_job
         from .export import filename_for, format_info, is_supported, render
 
         job = store.get(job_id)
@@ -340,7 +419,8 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
                 status_code=409,
                 content={"id": job.id, "state": job.state, "progress": job.progress},
             )
-        body = render(fmt, job)
+        # 편집한 세그먼트가 있으면 그것을 내보낸다 — 고친 문장이 자막에 반영된다.
+        body = render(fmt, edited_job(job, settings))
         headers = {
             "Content-Disposition": f'attachment; filename="{filename_for(job.id, fmt)}"',
             # 같은 작업·같은 형식이면 같은 바이트임을 알린다.
@@ -352,6 +432,120 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
             media_type=format_info(fmt)["mime"],
             headers=headers,
         )
+
+    @app.get("/editor/{job_id}")
+    def editor_page(job_id: str):
+        """편집 화면(Issue #10) — 파형·전사문을 같은 시간축에 그린다."""
+        from .web import page
+
+        return HTMLResponse(page("editor.html"))
+
+    @app.get("/jobs/{job_id}/edit")
+    def get_editable(job_id: str):
+        """편집 화면이 필요한 것을 한 번에 준다(Issue #10).
+
+        세그먼트(편집본이 있으면 그것), 파형 봉우리, 재생용 오디오 주소,
+        되돌리기 가능 여부를 담는다.
+        """
+        from .edits import edited_job, load_segments, saved_info
+        from .waveform import WaveformError, duration_of, peaks
+
+        job = _done_job_or_error(store, job_id)
+        if not isinstance(job, Job):
+            return job
+        segments = load_segments(settings, job_id) or [dict(s) for s in job.segments]
+        if not segments:
+            segments = _fallback_segments(job)
+        audio = job.audio_path
+        values: list[float] = []
+        duration = job.duration_seconds
+        if audio:
+            try:
+                values = peaks(Path(audio))
+                duration = duration_of(Path(audio)) or duration
+            except WaveformError:
+                values = []
+        editor = _editor_for(app, job_id, segments)
+        return {
+            "id": job.id,
+            "filename": job.filename,
+            "duration_seconds": round(float(duration), 3),
+            "segments": editor.segments,
+            "waveform": values,
+            "audio_url": f"/jobs/{job.id}/audio" if audio else None,
+            "can_undo": editor.can_undo,
+            "can_redo": editor.can_redo,
+            "labels": dict(job.speaker_labels),
+            **saved_info(settings, job_id),
+        }
+
+    @app.post("/jobs/{job_id}/edit")
+    def apply_edit(job_id: str, body: EditRequest):
+        """편집 한 단계를 적용하고 저장한다(Issue #10).
+
+        성공하면 편집한 세그먼트와 저장 시각을 돌려준다. 화면은 이 시각을 보고
+        "저장됨"을 표시하므로, 서버가 저장하지 못했는데 저장됐다고 보이지 않는다.
+        """
+        from .edit import EditError, delete, edit_text, merge, split
+        from .edits import load_segments, save_segments, saved_info
+
+        job = _done_job_or_error(store, job_id)
+        if not isinstance(job, Job):
+            return job
+        existing = load_segments(settings, job_id) or [dict(s) for s in job.segments]
+        if not existing:
+            existing = _fallback_segments(job)
+        editor = _editor_for(app, job_id, existing)
+        try:
+            if body.operation == "text":
+                if body.index is None or body.text is None:
+                    raise EditError("text 편집에는 index와 text가 필요합니다")
+                segments = editor.apply(edit_text, body.index, body.text)
+            elif body.operation == "split":
+                if body.index is None or body.at is None:
+                    raise EditError("split 편집에는 index와 at이 필요합니다")
+                segments = editor.apply(split, body.index, body.at)
+            elif body.operation == "merge":
+                if body.index is None:
+                    raise EditError("merge 편집에는 index가 필요합니다")
+                segments = editor.apply(merge, body.index)
+            elif body.operation == "delete":
+                if body.index is None:
+                    raise EditError("delete 편집에는 index가 필요합니다")
+                segments = editor.apply(delete, body.index)
+            elif body.operation == "undo":
+                segments = editor.undo()
+            elif body.operation == "redo":
+                segments = editor.redo()
+            else:
+                raise EditError(f"모르는 편집입니다: {body.operation}")
+        except EditError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        saved_at = save_segments(settings, job_id, segments)
+        store.update(job_id, segments_saved_at=saved_at)
+        return {
+            "id": job_id,
+            "segments": segments,
+            "saved_at": saved_at,
+            "can_undo": editor.can_undo,
+            "can_redo": editor.can_redo,
+            "count": len(segments),
+            **saved_info(settings, job_id),
+        }
+
+    @app.get("/jobs/{job_id}/audio")
+    def job_audio(job_id: str):
+        """편집 화면 재생용 오디오(Issue #10 AC-4).
+
+        ``FileResponse``가 Range 요청을 처리하므로 브라우저가 일부만 받아
+        원하는 지점부터 바로 재생할 수 있다.
+        """
+        job = store.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="그런 작업이 없습니다.")
+        if not job.audio_path or not Path(job.audio_path).exists():
+            raise HTTPException(status_code=404, detail="이 작업의 오디오가 남아 있지 않습니다.")
+        return FileResponse(job.audio_path, media_type="audio/wav", filename=f"{job_id}.wav")
 
     @app.get("/sessions/{session_id}/transcript")
     def get_session(session_id: str):

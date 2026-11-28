@@ -38,6 +38,9 @@ class Job:
     translations: dict[str, dict] = field(default_factory=dict)
     error: str = ""
     duration_seconds: float = 0.0
+    # 편집 화면(Issue #10) — data_dir에 남긴 재생용 오디오. 없으면 None.
+    audio_path: str | None = None
+    segments_saved_at: float | None = None
     created_at: float = field(default_factory=time.time)
 
     def as_dict(self, *, include_transcript: bool = True) -> dict:
@@ -301,6 +304,9 @@ def run_job(
         # 화자 라벨까지 붙인 뒤에야 done으로 바꾼다 — 그 전에 done이면 클라이언트가
         # 세그먼트 없는 결과를 완료로 읽는다.
         _finish_speakers(store, settings, job_id, audio, duration, num_speakers, diarize)
+        # 편집 화면이 재생·파형을 그리려면 오디오가 남아 있어야 한다.
+        # work_dir은 곧 지워지므로 data_dir에 복사해 둔다(Issue #10).
+        _keep_for_editor(store, settings, job_id, audio)
         store.update(job_id, progress=100, state="done")
     except MediaError as exc:
         store.update(job_id, state="failed", error=str(exc))
@@ -309,6 +315,21 @@ def run_job(
     finally:
         store.discard(job_id)
         upload.unlink(missing_ok=True)
+
+
+def _keep_for_editor(store: JobStore, settings: Settings, job_id: str, audio: Path) -> None:
+    """편집 화면용 오디오를 data_dir에 남기고 경로를 작업에 적는다(Issue #10).
+
+    복사가 실패해도 전사 결과는 유효하다 — 재생만 안 되므로 사유를 남기지 않고 넘어간다.
+    """
+    from .edits import persist_audio
+
+    try:
+        kept = persist_audio(settings, job_id, audio)
+    except OSError:
+        return
+    if kept is not None:
+        store.update(job_id, audio_path=str(kept))
 
 
 def clean_transcript(text: str, settings: Settings) -> str:

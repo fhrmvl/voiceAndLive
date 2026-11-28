@@ -31,6 +31,10 @@ dev = ["pytest>=8", "httpx>=0.27"]
 [tool.setuptools.packages.find]
 where = ["src"]
 
+# 화면 HTML은 빌드 도구 없이 패키지에 그대로 넣는다(Issue #10).
+[tool.setuptools.package-data]
+voicetotext = ["web/*.html"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = ["slow: 실제 엔진·오디오로 도는 검증(기본 실행에서 제외하려면 -m 'not slow')"]
