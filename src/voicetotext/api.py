@@ -4,12 +4,21 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import (
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.responses import JSONResponse
 
 from .config import Settings
 from .engine import Engine, build_engine
 from .jobs import JobStore, run_job_async
+from .language import UnsupportedLanguage, language_name, normalize_language, supported_languages
 from .media import MediaError, check_supported, extension_of
 from .stream import SessionStore, StreamTranscriber
 
@@ -55,16 +64,25 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
                 for d in detect_devices()
             ],
             "model_tiers": [t.as_dict() for t in model_tiers(settings.engine)],
+            "languages": supported_languages(),
             "offline_processing": True,
         }
 
     @app.post("/jobs", status_code=202)
-    async def create_job(file: Annotated[UploadFile, File(description="오디오·영상 파일")]):
+    async def create_job(
+        file: Annotated[UploadFile, File(description="오디오·영상 파일")],
+        language: Annotated[str | None, Form(description="ko·en·ja·zh, 비우면 자동 검출")] = None,
+    ):
         filename = file.filename or ""
         try:
             check_supported(filename)
         except MediaError as exc:
             raise HTTPException(status_code=415, detail=str(exc)) from exc
+
+        try:
+            requested = normalize_language(language)
+        except UnsupportedLanguage as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
         job = store.new_job(filename)
         upload = store.job_dir(job.id) / f"upload{extension_of(filename)}"
@@ -96,7 +114,9 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
             store.discard(job.id)
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-        run_job_async(store, settings, active, job.id, upload)
+        run_job_async(store, settings, active, job.id, upload, requested)
+        job.language = requested
+        job.detection_skipped = requested is not None
         return job.as_dict()
 
     @app.get("/jobs/{job_id}")
@@ -116,7 +136,28 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         if job.state != "done":
             return JSONResponse(status_code=409, content={"id": job.id, "state": job.state, "progress": job.progress})
         # AC-1: words 배열(word·start·end)을 전사문과 함께 돌려준다.
-        return {"id": job.id, "state": job.state, "text": job.transcript, "words": list(job.words)}
+        return {
+            "id": job.id,
+            "state": job.state,
+            "text": job.transcript,
+            "words": list(job.words),
+            **job.language_dict(settings.language_threshold),
+        }
+
+    @app.get("/jobs/{job_id}/language")
+    def get_language(job_id: str):
+        """검출 언어와 신뢰도만 따로 본다(Issue #8)."""
+        job = store.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="그런 작업이 없습니다.")
+        if job.state == "failed":
+            return JSONResponse(status_code=409, content={"id": job.id, "state": job.state, "error": job.error})
+        if job.state != "done":
+            return JSONResponse(
+                status_code=409,
+                content={"id": job.id, "state": job.state, "progress": job.progress},
+            )
+        return {"id": job.id, "state": job.state, **job.language_dict(settings.language_threshold)}
 
     @app.get("/jobs/{job_id}/words")
     def get_words(job_id: str):
@@ -151,7 +192,13 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         streamer = None
         try:
             hello = await websocket.receive_json()
-            session = sessions.get_or_create(hello.get("session_id"))
+            try:
+                requested = normalize_language(hello.get("language"))
+            except UnsupportedLanguage as exc:
+                await websocket.send_json({"type": "error", "detail": str(exc)})
+                await websocket.close(code=1008)
+                return
+            session = sessions.get_or_create(hello.get("session_id"), requested)
             try:
                 active = get_engine()
             except MediaError as exc:
@@ -165,6 +212,8 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
                     "session_id": session.session_id,
                     "segments": [s.as_dict() for s in session.segments],
                     "text": session.transcript(),
+                    "language": session.language,
+                    "detection_skipped": session.detection_skipped,
                 }
             )
 

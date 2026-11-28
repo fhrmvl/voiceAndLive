@@ -22,6 +22,7 @@ python3.11 -m venv .venv
 
 ```bash
 curl -F "file=@meeting.wav" http://127.0.0.1:8000/jobs
+curl -F "file=@meeting.wav" -F "language=ko" http://127.0.0.1:8000/jobs   # 언어 지정
 curl http://127.0.0.1:8000/jobs/<id>
 curl http://127.0.0.1:8000/jobs/<id>/transcript
 ```
@@ -31,15 +32,49 @@ curl http://127.0.0.1:8000/jobs/<id>/transcript
 | 메서드 | 경로 | 설명 |
 |---|---|---|
 | `GET` | `/health` | 상태 확인 |
-| `GET` | `/capabilities` | 엔진·장치·모델 등급별 디스크 사용량 |
-| `POST` | `/jobs` | 파일 업로드 → 작업 생성 (`202`) |
+| `GET` | `/capabilities` | 엔진·장치·모델 등급별 디스크 사용량·지원 언어 |
+| `POST` | `/jobs` | 파일 업로드 → 작업 생성 (`202`). `language` 생략 시 자동 검출 |
 | `GET` | `/jobs/{id}` | 상태·진행률 조회 |
 | `GET` | `/jobs/{id}/transcript` | 완료된 전사문 + `words` 배열 (`409`면 아직 진행 중/실패) |
 | `GET` | `/jobs/{id}/words` | 단어 타임스탬프만 (`[{word, start, end, confidence}]`) |
+| `GET` | `/jobs/{id}/language` | 검출·지정 언어와 신뢰도 |
 | `WS` | `/stream` | 마이크 오디오 실시간 전사 |
 | `GET` | `/sessions/{id}/transcript` | 스트리밍 세션의 확정 전사문 |
 
 작업 상태: `queued → running → done | failed`.
+
+## 언어 (다국어·자동 검출)
+
+`POST /jobs`의 `language`를 생략하면 첫 구간에서 엔진이 언어를 검출하고, 그 언어를 나머지 구간에
+고정한다(긴 파일에서 구간마다 언어가 튀는 것을 막는다). `language`를 주면 검출을 건너뛴다.
+
+```json
+// GET /jobs/{id}/language
+{
+  "language": "ko", "language_name": "한국어",
+  "detected_language": "ko", "confidence": 0.98,
+  "confidence_threshold": 0.5, "low_confidence": false,
+  "detected": true, "skipped": false, "supported": true
+}
+```
+
+- 지원 코드: `ko`·`en`·`ja`·`zh`(지역 표기 `ko-KR`·`en_US`도 받는다). 그 밖의 언어는 `400`.
+- `confidence`가 임계값보다 낮으면 `low_confidence`가 참이다(`VT_LANGUAGE_THRESHOLD`).
+
+### 코드 스위칭 표기 유지
+
+Whisper는 한국어 문장 속 영어 단어를 한글 음차로 바꾸는 일이 잦다(`zoom` → `중`). 어휘 힌트
+(`hotwords`)를 넣으면 원 표기가 살아나지만, 한국어만 이어지는 발화에서는 결과가 어휘 목록으로
+변질될 수 있다. 그래서 기본 정책(`auto`)은 **힌트를 붙여 전사하고, 결과가 힌트 단어로 뒤덮였을
+때만 힌트 없이 한 번 더** 돌려 나은 쪽을 쓴다. 힌트가 잘 맞으면 두 번 돌지 않는다.
+
+| `VT_HINT_POLICY` | 동작 |
+|---|---|
+| `auto`(기본) | 힌트 사용, 잠식 시에만 재전사 |
+| `always` | 항상 힌트 사용 |
+| `off` | 힌트 사용 안 함 |
+
+힌트 목록은 `VT_LANGUAGE_HINTS="Zoom,Slack,GitHub"`로 바꾸거나 더한다(`,` 구분, `-`면 끔).
 
 ## 단어 타임스탬프
 
@@ -106,6 +141,9 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 | `VT_WORK_DIR` | `/tmp/voicetotext` | 작업 폴더 상위 경로 |
 | `VT_VAD` | `silero` | `silero` 또는 `energy`(의존성 없음) |
 | `VT_STREAM_SILENCE_MS` | `1000` | 이만큼 조용하면 발화를 확정한다 |
+| `VT_LANGUAGE_THRESHOLD` | `0.5` | 검출 신뢰도가 이보다 낮으면 `low_confidence` |
+| `VT_LANGUAGE_HINTS` | (내장 목록) | 코드 스위칭용 어휘 힌트(`,` 구분, `-`면 끔) |
+| `VT_HINT_POLICY` | `auto` | `auto`·`always`·`off` |
 
 첫 전사 때 모델을 내려받는다(Hugging Face, 무료). 이후에는 로컬 캐시만 쓴다.
 
@@ -117,9 +155,9 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 
 실제 엔진 검증은 `docs/verification-issue-4.md`(파일 전사), `docs/verification-issue-5.md`(실시간),
 `docs/verification-issue-15.md`(엔진 3종·장치 감지·오프라인), `docs/verification-issue-7.md`
-(단어 타임스탬프·경계 보정)에 결과를 남겼다.
+(단어 타임스탬프·경계 보정), `docs/verification-issue-8.md`(다국어·언어 검출)에 결과를 남겼다.
 
 ## 범위
 
-이 단계는 파일 전사(#4), 실시간 마이크(#5), 엔진·장치 선택(#15), 단어 타임스탬프(#7)를 다룬다.
-화자 분리(#6), 내보내기(#11)는 후속 이슈다.
+이 단계는 파일 전사(#4), 실시간 마이크(#5), 엔진·장치 선택(#15), 단어 타임스탬프(#7),
+다국어·언어 자동 검출(#8)을 다룬다. 화자 분리(#6), 내보내기(#11)는 후속 이슈다.

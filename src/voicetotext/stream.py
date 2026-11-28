@@ -30,14 +30,18 @@ class Segment:
     start: float
     end: float
     text: str
+    language: str | None = None
 
     def as_dict(self) -> dict:
-        return {
+        data = {
             "segment_id": self.segment_id,
             "start": round(self.start, 3),
             "end": round(self.end, 3),
             "text": self.text,
         }
+        if self.language:
+            data["language"] = self.language
+        return data
 
 
 @dataclass
@@ -47,14 +51,20 @@ class StreamSession:
     segments: list[Segment] = field(default_factory=list)
     offset: float = 0.0
     interim: str = ""
+    # 세션에서 정한 언어 — 첫 발화에서 검출하고 이후 고정한다(Issue #8)
+    language: str | None = None
+    language_probability: float | None = None
+    requested_language: str | None = None
+    detection_skipped: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
 
-    def add_segment(self, start: float, end: float, text: str) -> Segment:
+    def add_segment(self, start: float, end: float, text: str, language: str | None = None) -> Segment:
         seg = Segment(
             segment_id=uuid.uuid4().hex[:12],
             start=self.offset + start,
             end=self.offset + end,
             text=text.strip(),
+            language=language,
         )
         with self.lock:
             self.segments.append(seg)
@@ -65,11 +75,24 @@ class StreamSession:
             return " ".join(s.text for s in self.segments if s.text).strip()
 
     def as_dict(self) -> dict:
+        from .language import language_info
+
+        info = language_info(
+            self.requested_language if self.detection_skipped else None,
+            None if self.detection_skipped else self.language,
+            self.language_probability,
+        )
+        if self.detection_skipped:
+            info.code = self.requested_language
+        info_dict = info.as_dict()
+        info_dict["language"] = self.language or self.requested_language
+        info_dict["language_name"] = info_dict["language_name"] or None
         with self.lock:
             return {
                 "session_id": self.session_id,
                 "segments": [s.as_dict() for s in self.segments],
                 "text": " ".join(s.text for s in self.segments if s.text).strip(),
+                **info_dict,
             }
 
 
@@ -80,12 +103,14 @@ class SessionStore:
         self._sessions: dict[str, StreamSession] = {}
         self._lock = threading.Lock()
 
-    def get_or_create(self, session_id: str | None) -> StreamSession:
+    def get_or_create(self, session_id: str | None, language: str | None = None) -> StreamSession:
         with self._lock:
             if session_id and session_id in self._sessions:
                 return self._sessions[session_id]
             sid = session_id or uuid.uuid4().hex
-            session = StreamSession(session_id=sid)
+            session = StreamSession(session_id=sid, requested_language=language)
+            session.detection_skipped = language is not None
+            session.language = language
             self._sessions[sid] = session
             return session
 
@@ -142,7 +167,7 @@ class StreamTranscriber:
             if not pcm or len(pcm) < int(min_seconds * SAMPLE_RATE) * 2:
                 return None
             self._last_interim_at = now
-        text = self._transcribe(pcm)
+        text = self._transcribe(pcm)[0]
         self.session.interim = text
         return text
 
@@ -155,15 +180,37 @@ class StreamTranscriber:
             return [self._commit(tail)]
 
     def _commit(self, utterance: Utterance) -> Segment:
-        text = self._transcribe(utterance.pcm)
-        return self.session.add_segment(utterance.start, utterance.end, text)
+        text, language, probability = self._transcribe(utterance.pcm)
+        self._pin_language(language, probability)
+        return self.session.add_segment(
+            utterance.start, utterance.end, text, self.session.language or language
+        )
 
-    def _transcribe(self, pcm: bytes) -> str:
+    def _pin_language(self, language: str | None, probability: float | None) -> None:
+        """세션 첫 발화에서 정한 언어를 이후 발화에 고정한다(Issue #8).
+
+        사용자가 언어를 지정했으면 검출하지 않으므로 아무것도 하지 않는다.
+        """
+        if self.session.detection_skipped or not language:
+            return
+        with self.session.lock:
+            if self.session.language is None:
+                self.session.language = language
+                self.session.language_probability = probability
+
+    def _transcribe(self, pcm: bytes) -> tuple[str, str | None, float | None]:
         if not pcm:
-            return ""
+            return "", None, None
         with tempfile.TemporaryDirectory() as tmp:
             wav = _write_wav(pcm, Path(tmp) / "utterance.wav")
-            return self.engine.transcribe(wav)
+            # 세션 언어가 정해졌으면 그 언어로 전사한다(검출 생략).
+            language = self.session.language
+            method = getattr(self.engine, "transcribe_chunk", None)
+            if method is not None:
+                result = method(wav, language)
+                probability = result.language_probability if result.detected else None
+                return result.text, result.language or language, probability
+            return self.engine.transcribe(wav), language, None
 
 
 __all__ = [
