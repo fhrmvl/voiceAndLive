@@ -13,7 +13,8 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, Field
 
 from .config import Settings
 from .engine import Engine, build_engine
@@ -23,6 +24,25 @@ from .media import MediaError, check_supported, extension_of
 from .stream import SessionStore, StreamTranscriber
 
 _CHUNK = 1024 * 1024
+
+
+class SpeakerLabelsRequest(BaseModel):
+    """화자 표시 이름 변경 본문: ``{"labels": {"화자1": "김민수"}}``.
+
+    본문을 맨 dict로 받으면 ``{"labels": ...}`` 형태를 보냈을 때 422가 나고
+    무엇이 틀렸는지 알기 어렵다. 키를 드러내 두면 오류 메시지가 정확해진다.
+    """
+
+    labels: dict[str, str] = Field(
+        ...,
+        description='화자 키 → 표시 이름. 예: {"화자1": "김민수"}',
+    )
+
+
+def _sha256(text: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _readable(job) -> str:
@@ -43,6 +63,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
     store = JobStore(settings)
     sessions = SessionStore()
     app.state.sessions = sessions
+    app.state.store = store
 
     def get_engine() -> Engine:
         # 엔진은 첫 전사 때 만들고 재사용한다(모델 로딩이 비싸다).
@@ -183,8 +204,13 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         }
 
     @app.patch("/jobs/{job_id}/speakers")
-    def rename_speakers(job_id: str, labels: dict[str, str]):
-        """화자 라벨을 사람 이름으로 바꾼다(Issue #6 AC-3). 저장 후 조회에 유지된다."""
+    def rename_speakers(job_id: str, body: SpeakerLabelsRequest):
+        """화자 라벨을 사람 이름으로 바꾼다(Issue #6 AC-3). 저장 후 조회에 유지된다.
+
+        본문은 ``{"labels": {"S1": "김민수"}}`` 꼴이다. 키를 감싸 두면 나중에
+        필드를 더해도 뜻이 흔들리지 않는다.
+        """
+        labels = body.labels
         job = store.get(job_id)
         if job is None:
             raise HTTPException(status_code=404, detail="그런 작업이 없습니다.")
@@ -229,6 +255,47 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         if job.state != "done":
             return JSONResponse(status_code=409, content={"id": job.id, "state": job.state, "progress": job.progress})
         return {"id": job.id, "state": job.state, "words": list(job.words)}
+
+    @app.get("/jobs/{job_id}/export/{fmt}")
+    def export_job(job_id: str, fmt: str):
+        """전사 결과를 SRT·WebVTT·TXT·JSON 파일로 내려받는다(Issue #11).
+
+        화자 라벨을 바꿨으면 자막에도 그 이름이 쓰인다(AC-4). 같은 작업은 같은
+        바이트를 돌려준다(AC-3) — 내려받은 파일을 그대로 비교할 수 있다.
+        """
+        from .export import filename_for, format_info, is_supported, render
+
+        job = store.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="그런 작업이 없습니다.")
+        if not is_supported(fmt):
+            # 형식 이름이 틀린 것은 작업 상태와 무관하게 415로 알린다.
+            raise HTTPException(
+                status_code=415,
+                detail=f"지원하지 않는 형식입니다: {fmt} (srt·vtt·txt·json)",
+            )
+        if job.state == "failed":
+            return JSONResponse(
+                status_code=409,
+                content={"id": job.id, "state": job.state, "error": job.error},
+            )
+        if job.state != "done":
+            return JSONResponse(
+                status_code=409,
+                content={"id": job.id, "state": job.state, "progress": job.progress},
+            )
+        body = render(fmt, job)
+        headers = {
+            "Content-Disposition": f'attachment; filename="{filename_for(job.id, fmt)}"',
+            # 같은 작업·같은 형식이면 같은 바이트임을 알린다.
+            "X-Content-SHA256": _sha256(body),
+            "Cache-Control": "no-store",
+        }
+        return Response(
+            content=body.encode("utf-8"),
+            media_type=format_info(fmt)["mime"],
+            headers=headers,
+        )
 
     @app.get("/sessions/{session_id}/transcript")
     def get_session(session_id: str):
