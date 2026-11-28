@@ -31,6 +31,9 @@ class Job:
     language_probability: float | None = None
     detected_language: str | None = None
     detection_skipped: bool = False
+    segments: list[dict] = field(default_factory=list)
+    speaker_labels: dict[str, str] = field(default_factory=dict)
+    diarization: dict = field(default_factory=dict)
     error: str = ""
     duration_seconds: float = 0.0
     created_at: float = field(default_factory=time.time)
@@ -49,7 +52,24 @@ class Job:
         if include_transcript:
             data["transcript"] = self.transcript
             data["words"] = list(self.words)
+            data["segments"] = [dict(s) for s in self.segments]
         return data
+
+    def speaker_list(self) -> list[dict]:
+        """세그먼트에 등장한 화자와 표시 이름(Issue #6 AC-3)."""
+        seen: list[str] = []
+        for segment in self.segments:
+            speaker = segment.get("speaker")
+            if speaker and speaker not in seen:
+                seen.append(speaker)
+        return [
+            {
+                "speaker": name,
+                "label": self.speaker_labels.get(name, name),
+                "segments": sum(1 for s in self.segments if s.get("speaker") == name),
+            }
+            for name in seen
+        ]
 
     def language_dict(self, threshold: float = 0.5) -> dict:
         """언어 정보만 따로(Issue #8) — 한 번의 전사 결과로 채운다.
@@ -150,6 +170,51 @@ def _transcribe_with_policy(
     return hinted_words, hinted
 
 
+def _finish_speakers(
+    store: JobStore,
+    settings: Settings,
+    job_id: str,
+    audio: Path,
+    duration: float,
+    num_speakers: int | None,
+    enabled: bool,
+) -> None:
+    """단어 시각을 세그먼트로 묶고 화자 라벨을 붙인다(Issue #6).
+
+    화자 분리가 실패해도 전사 자체는 살린다 — 라벨 없이 끝내고 사유만 남긴다.
+    """
+    from .diarize import assign_speakers, diarize
+    from .segments import build_segments
+
+    job = store.get(job_id)
+    if job is None:
+        return
+    segments = build_segments(job.words)
+    if not enabled or not segments:
+        store.update(job_id, segments=segments)
+        return
+    try:
+        result = diarize(
+            audio,
+            num_speakers=num_speakers,
+            method=settings.diarization,
+            token=settings.hf_token or None,
+        )
+    except Exception as exc:  # 모델·토큰 문제 — 전사는 유지한다
+        store.update(
+            job_id,
+            segments=segments,
+            diarization={"method": settings.diarization, "speakers": 0, "error": str(exc)},
+        )
+        return
+    assign_speakers(segments, result.turns)
+    store.update(
+        job_id,
+        segments=segments,
+        diarization={**result.as_dict(), "turns": [t.as_dict() for t in result.turns]},
+    )
+
+
 def run_job(
     store: JobStore,
     settings: Settings,
@@ -157,6 +222,8 @@ def run_job(
     job_id: str,
     upload: Path,
     language: str | None = None,
+    num_speakers: int | None = None,
+    diarize: bool = True,
 ) -> None:
     """업로드 파일 하나를 끝까지 처리한다. 예외는 job.error로 남긴다.
 
@@ -227,9 +294,12 @@ def run_job(
             job_id,
             transcript=clean_transcript(" ".join(parts).strip(), settings),
             words=clamp_words(words, duration),
-            progress=100,
-            state="done",
+            progress=98,
         )
+        # 화자 라벨까지 붙인 뒤에야 done으로 바꾼다 — 그 전에 done이면 클라이언트가
+        # 세그먼트 없는 결과를 완료로 읽는다.
+        _finish_speakers(store, settings, job_id, audio, duration, num_speakers, diarize)
+        store.update(job_id, progress=100, state="done")
     except MediaError as exc:
         store.update(job_id, state="failed", error=str(exc))
     except Exception as exc:  # 엔진 내부 오류 등 — job을 실패로 남기고 서버는 산다
@@ -259,10 +329,11 @@ def run_job_async(
     job_id: str,
     upload: Path,
     language: str | None = None,
+    num_speakers: int | None = None,
 ) -> None:
     thread = threading.Thread(
         target=run_job,
-        args=(store, settings, engine, job_id, upload, language),
+        args=(store, settings, engine, job_id, upload, language, num_speakers),
         daemon=True,
     )
     thread.start()

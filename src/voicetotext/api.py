@@ -25,6 +25,18 @@ from .stream import SessionStore, StreamTranscriber
 _CHUNK = 1024 * 1024
 
 
+def _readable(job) -> str:
+    """화자 라벨을 붙인 읽기용 텍스트. 화자 구분이 없으면 전사문 그대로."""
+    from .segments import segments_as_text
+
+    if not job.segments:
+        return job.transcript
+    labeled = any(segment.get("speaker") for segment in job.segments)
+    if not labeled:
+        return job.transcript
+    return segments_as_text(job.segments, job.speaker_labels)
+
+
 def create_app(settings: Settings | None = None, engine: Engine | None = None) -> FastAPI:
     settings = settings or Settings()
     app = FastAPI(title="voicetotext", version="0.1.0", description="무료·로컬 음성전사 API")
@@ -72,8 +84,11 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
     async def create_job(
         file: Annotated[UploadFile, File(description="오디오·영상 파일")],
         language: Annotated[str | None, Form(description="ko·en·ja·zh, 비우면 자동 검출")] = None,
+        num_speakers: Annotated[int | None, Form(description="화자 수(비우면 자동 추정)")] = None,
     ):
         filename = file.filename or ""
+        if num_speakers is not None and not 1 <= num_speakers <= 8:
+            raise HTTPException(status_code=422, detail="num_speakers는 1~8 사이여야 합니다.")
         try:
             check_supported(filename)
         except MediaError as exc:
@@ -114,7 +129,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
             store.discard(job.id)
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-        run_job_async(store, settings, active, job.id, upload, requested)
+        run_job_async(store, settings, active, job.id, upload, requested, num_speakers)
         job.language = requested
         job.detection_skipped = requested is not None
         return job.as_dict()
@@ -139,10 +154,54 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         return {
             "id": job.id,
             "state": job.state,
-            "text": job.transcript,
+            "text": _readable(job),
+            "transcript": job.transcript,
             "words": list(job.words),
+            "segments": [dict(s) for s in job.segments],
+            "speakers": job.speaker_list(),
+            "diarization": dict(job.diarization),
             **job.language_dict(settings.language_threshold),
         }
+
+    @app.get("/jobs/{job_id}/speakers")
+    def get_speakers(job_id: str):
+        """화자별 라벨과 발화 수, 화자 구간(Issue #6)."""
+        job = store.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="그런 작업이 없습니다.")
+        if job.state == "failed":
+            return JSONResponse(status_code=409, content={"id": job.id, "state": job.state, "error": job.error})
+        if job.state != "done":
+            return JSONResponse(
+                status_code=409,
+                content={"id": job.id, "state": job.state, "progress": job.progress},
+            )
+        return {
+            "id": job.id,
+            "speakers": job.speaker_list(),
+            "diarization": dict(job.diarization),
+        }
+
+    @app.patch("/jobs/{job_id}/speakers")
+    def rename_speakers(job_id: str, labels: dict[str, str]):
+        """화자 라벨을 사람 이름으로 바꾼다(Issue #6 AC-3). 저장 후 조회에 유지된다."""
+        job = store.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="그런 작업이 없습니다.")
+        if job.state != "done":
+            raise HTTPException(status_code=409, detail="완료된 작업만 라벨을 바꿀 수 있습니다.")
+        known = {speaker["speaker"] for speaker in job.speaker_list()}
+        unknown = sorted(set(labels) - known)
+        if unknown:
+            raise HTTPException(status_code=422, detail=f"없는 화자입니다: {', '.join(unknown)}")
+        cleaned = {}
+        for key, value in labels.items():
+            name = (value or "").strip()
+            if not name or len(name) > 40:
+                raise HTTPException(status_code=422, detail="라벨은 1~40자여야 합니다.")
+            cleaned[key] = name
+        store.update(job_id, speaker_labels={**job.speaker_labels, **cleaned})
+        return {"id": job.id, "speakers": job.speaker_list(), "text": _readable(job)}
 
     @app.get("/jobs/{job_id}/language")
     def get_language(job_id: str):
