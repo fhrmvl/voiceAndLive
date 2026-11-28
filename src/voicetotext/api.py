@@ -70,6 +70,58 @@ class EditRequest(BaseModel):
     at: float | None = Field(default=None, description="나눌 시각(초, operation=split)")
 
 
+class ShareRequest(BaseModel):
+    """공유 링크 생성 본문: ``{"scope": "transcript"}`` (Issue #14).
+
+    범위를 비우면 전사문만 보이는 ``transcript``다 — 가증 좁은 쪽을 기본으로 둔다.
+    """
+
+    scope: str | None = Field(
+        default=None,
+        description="transcript(기본)·segments·full",
+    )
+
+
+def _extension(fmt: str) -> str:
+    return "notion.json" if (fmt or "").lower() in {"notion", "json"} else "md"
+
+
+def _edited_segments(settings, job) -> list[dict] | None:
+    """편집본이 있으면 그 세그먼트를 쓴다 — 고친 문장이 노트에 실린다."""
+    from .edits import edited_job
+    from .export import job_segments
+
+    return job_segments(edited_job(job, settings))
+
+
+def _deliverable(settings, store, job_id: str):
+    """노트·공유에 쓸 수 있는 작업인가. ``(job, error_response)``."""
+    job = store.get(job_id)
+    if job is None:
+        from .search import restore_job
+
+        job = restore_job(settings, job_id)
+    if job is None:
+        return None, JSONResponse(status_code=404, content={"detail": "그런 기록이 없습니다"})
+    return job, None
+
+
+def _shared_payload(settings, token: str) -> dict:
+    """공유 링크의 응답 본문. 공유 범위 밖 정보는 싣지 않는다."""
+    from .search import open_index
+    from .share import resolve, shared_view
+    from .summarize import load_summary
+
+    found = resolve(settings, token)
+    if found is None:
+        raise HTTPException(status_code=404, detail="그런 공유 링크가 없습니다")
+    record = open_index(settings).get_recording(found["recording_id"], with_segments=True)
+    if record is None:
+        raise HTTPException(status_code=404, detail="공유된 기록이 더 이상 없습니다")
+    summary = load_summary(settings, record["id"])
+    return shared_view(record, found.get("scope") or "transcript", summary=summary)
+
+
 def _sha256(text: str) -> str:
     import hashlib
 
@@ -504,6 +556,118 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         app.state.store.discard(recording_id)
         app.state.editors.pop(recording_id, None)
         return {"id": recording_id, "deleted": True}
+
+    # --- 노트 내보내기·연동(Issue #14) ----------------------------------
+    @app.get("/jobs/{job_id}/note")
+    def export_note(job_id: str, fmt: str = "md", save: bool = False):
+        """Obsidian·Notion이 읽는 Markdown·JSON을 만든다(Issue #14 AC-1).
+
+        ``save=true``면 연동 폴더에도 쓴다 — 같은 기록은 같은 파일을 덮어쓴다(AC-2).
+        """
+        from .notes import NoteError, export_to_folder, render
+
+        job, error = _deliverable(settings, store, job_id)
+        if error is not None:
+            return error
+        segments = _edited_segments(settings, job)
+        try:
+            body = render(fmt, job, segments)
+            written = export_to_folder(settings, job, segments) if save else []
+        except NoteError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        media = "application/json; charset=utf-8" if fmt.lower() in {"notion", "json"} else "text/markdown; charset=utf-8"
+        return Response(
+            content=body.encode("utf-8"),
+            media_type=media,
+            headers={
+                "Content-Disposition": f'attachment; filename="{job_id}.{_extension(fmt)}"',
+                "X-Note-Files": str(len(written)),
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.post("/jobs/{job_id}/integrations/{kind}")
+    def run_integration(job_id: str, kind: str):
+        """연동 하나를 실행한다(폴더 저장·웹훅). 실패해도 사유만 기록한다(AC-4)."""
+        from .notes import DeliveryError, deliver
+
+        job, error = _deliverable(settings, store, job_id)
+        if error is not None:
+            return error
+        if kind.lower() not in {"folder", "webhook"}:
+            raise HTTPException(status_code=404, detail=f"모르는 연동입니다: {kind}")
+        try:
+            state = deliver(settings, job, kind, _edited_segments(settings, job))
+        except DeliveryError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"id": job.id, **state}
+
+    @app.get("/jobs/{job_id}/integrations")
+    def integration_state(job_id: str):
+        """연동별 마지막 결과와 실패 사유 — 화면의 재시도 버튼이 이것을 본다."""
+        from .notes import deliveries
+
+        job, error = _deliverable(settings, store, job_id)
+        if error is not None:
+            return error
+        return {"id": job.id, "items": deliveries(settings, job.id)}
+
+    # --- 읽기 전용 공유 링크(Issue #14 AC-3) -----------------------------
+    @app.post("/recordings/{recording_id}/share")
+    def create_share_link(recording_id: str, body: ShareRequest | None = None):
+        """읽기 전용 공유 링크를 만든다. 범위는 transcript·segments·full."""
+        from .share import ShareError, create_share, list_shares
+
+        if app.state.store.get(recording_id) is None:
+            from .search import open_index
+
+            if open_index(settings).get_recording(recording_id) is None:
+                raise HTTPException(status_code=404, detail="그 기록이 없습니다")
+        try:
+            created = create_share(settings, recording_id, (body.scope if body else None))
+        except ShareError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {**created, "shares": list_shares(settings, recording_id)}
+
+    @app.get("/recordings/{recording_id}/share")
+    def recording_shares(recording_id: str):
+        """이 기록의 공유 링크 목록(토큰 원문은 만들 때만 돌려줬다)."""
+        from .share import list_shares
+
+        return {"id": recording_id, "items": list_shares(settings, recording_id)}
+
+    @app.delete("/recordings/{recording_id}/share/{token}")
+    def delete_share_link(recording_id: str, token: str):
+        """공유 링크를 회수한다 — 이후 그 링크는 404."""
+        from .share import resolve, revoke
+
+        found = resolve(settings, token)
+        if found is None or found.get("recording_id") != recording_id:
+            raise HTTPException(status_code=404, detail="그런 공유 링크가 없습니다")
+        revoke(settings, token)
+        return {"id": recording_id, "revoked": True}
+
+    @app.get("/shared/{token}", response_class=HTMLResponse)
+    def shared_page(token: str, format: str = ""):
+        """공유 링크 — 브라우저는 화면, ``?format=json``은 JSON(AC-3)."""
+        from .share import resolve
+        from .web import page
+
+        # 링크가 없으면 화면도 주지 않는다(404).
+        if resolve(settings, token) is None:
+            raise HTTPException(status_code=404, detail="그런 공유 링크가 없습니다")
+        if format.lower() == "json":
+            return JSONResponse(content=_shared_payload(settings, token))
+        return HTMLResponse(content=page("shared.html"))
+
+    @app.api_route(
+        "/shared/{token}",
+        methods=["POST", "PUT", "PATCH", "DELETE"],
+        include_in_schema=False,
+    )
+    def shared_write_refused(token: str):
+        """공유 링크로는 쓰기·수정·삭제를 할 수 없다(AC-3: 403)."""
+        raise HTTPException(status_code=403, detail="공유 링크는 읽기 전용입니다")
 
     @app.get("/search")
     def search_recordings(q: str = "", limit: int = 20, recording: str | None = None):

@@ -54,6 +54,13 @@ curl http://127.0.0.1:8000/jobs/<id>/transcript
 | `DELETE` | `/recordings/{id}` | 기록 삭제 (목록·검색에서도 사라짐) |
 | `GET` | `/search` | 전사문 검색 (`?q=`) |
 | `GET` | `/library` | 보관함·검색 화면 |
+| `GET` | `/jobs/{id}/note` | Obsidian·Notion용 Markdown/JSON (`?fmt=md\|notion`, `?save=true`면 폴더에도 씀) |
+| `POST` | `/jobs/{id}/integrations/{folder\|webhook}` | 동기화 실행 — 실패해도 사유만 기록 |
+| `GET` | `/jobs/{id}/integrations` | 연동별 마지막 결과·실패 사유·시도 횟수 |
+| `POST` | `/recordings/{id}/share` | 읽기 전용 공유 링크 생성 (`{"scope": "transcript"\| "segments"\| "full"}`) |
+| `GET` | `/recordings/{id}/share` | 이 기록의 공유 링크 목록(토큰 원문은 생성 때만) |
+| `DELETE` | `/recordings/{id}/share/{token}` | 공유 링크 회수 — 이후 404 |
+| `GET` | `/shared/{token}` | 공유 화면(`?format=json`이면 JSON). 쓰기 메서드는 403 |
 | `WS` | `/stream` | 마이크 오디오 실시간 전사 |
 | `GET` | `/sessions/{id}/transcript` | 스트리밍 세션의 확정 전사문 |
 
@@ -267,6 +274,48 @@ curl http://127.0.0.1:8000/jobs/<id>/summary     # 이미 만든 요약
 - 처리가 전사 길이의 2배를 넘었는지 `within_budget`으로 알려 준다.
 - 상세 검증: `docs/verification-issue-13.md`.
 
+## 노트 연동·공유 (Obsidian·Notion)
+
+전사 결과를 노트 도구가 바로 읽는 형식으로 내보내고, 동료에게 읽기 전용 링크로 보낸다.
+
+```bash
+curl http://127.0.0.1:8000/jobs/<id>/note -o 회의.md          # Obsidian Markdown
+curl http://127.0.0.1:8000/jobs/<id>/note?fmt=notion         # Notion 블록 JSON
+curl -X POST http://127.0.0.1:8000/jobs/<id>/integrations/folder
+curl -X POST http://127.0.0.1:8000/recordings/<id>/share -H 'content-type: application/json' \
+  -d '{"scope": "full"}'
+```
+
+### 내보내는 형식
+
+- **Obsidian**: YAML frontmatter(`title`·`date`·`source`·`job`·`language`·`duration`·`speakers`·`tags`)와
+  본문(제목·머리 정보·`## 전사`)을 담는다. 세그먼트마다 `- \`[mm:ss]\` **화자**: 문장`으로 적는다.
+  frontmatter가 있어 Obsidian에서 속성·태그로 골라볼 수 있고, Dataview 없이도 동작한다.
+- **Notion**: `page` 객체와 `heading_1`·`bulleted_list_item`·`paragraph` 블록으로 만든다. Notion 화면의
+  "Markdown 가져오기"로 두 형식 모두 받는다 — API 키·유료 애드온이 필요 없다.
+- 파일 이름은 `YYYY-MM-DD-<제목>-<id8>.md`로 **결정적**이다. 그래서 두 번 내보내도 새 파일이 생기지
+  않는다(같은 파일을 덮어쓴다). 쓰기는 임시 파일 → `os.replace`라 도중에 죽어도 반쯤 쓴 노트가 남지 않는다.
+
+### 연동과 재시도
+
+| `kind` | 하는 일 | 준비 |
+|---|---|---|
+| `folder` | `VT_NOTE_DIR`(기본 `VT_DATA_DIR/notes`)에 `.md`와 `.notion.json`을 쓴다 | 폴더 지정만 |
+| `webhook` | Markdown 본문을 `VT_WEBHOOK_URL`로 POST 한다 | 받는 쪽 서버(자체 호스팅·무료) |
+
+- 실패해도 예외를 올리지 않고 **사유를 남긴다**(`integrations.json`). `GET /jobs/{id}/integrations`가
+  `ok`·`attempts`·`failures`·`error`를 준다. 같은 경로를 다시 부르면 재시도이고 `attempts`가 는다.
+- 웹훅 주소는 `http(s)://`만 받고 `user:pass@` 자격 증명이 붙은 주소는 거절한다(주소가 기록에 남는다).
+
+### 공유 링크
+
+- 토큰은 `secrets.token_urlsafe(24)`로 만들고 **해시만 저장**한다. 파일이 새도 링크를 그대로 쓸 수는
+  없다. 그래서 토큰 원문은 **만들 때 한 번만** 돌아오고, 목록에는 나오지 않는다.
+- 범위는 `transcript`(기본)·`segments`·`full`. 좁은 쪽을 기본으로 둔다.
+- 공유 링크는 읽기 전용이다 — `GET`은 200(화면) 또는 `?format=json`, `PUT`·`POST`·`PATCH`·`DELETE`는
+  403. 없는 토큰과 회수한 토큰은 똑같이 404다(살아 있는지 알려 주지 않는다).
+- 상세 검증: `docs/verification-issue-14.md`.
+
 ## 단어 타임스탬프
 
 `/jobs/{id}/transcript`는 `text`와 함께 `words`를 준다. 시각은 초 단위이고 파일 시작 기준이다.
@@ -349,6 +398,9 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 | `VT_SUMMARIZE_LLAMACPP_URL` | `http://127.0.0.1:8080` | llama.cpp 주소(로컬만) |
 | `VT_SUMMARIZE_CHUNK_CHARS` | `2500` | 나눠 요약하는 글자 수 |
 | `VT_SUMMARIZE_TIMEOUT` | `300` | 모델 응답 제한(초) |
+| `VT_NOTE_DIR` | `VT_DATA_DIR/notes` | Obsidian vault·Notion 가져오기 폴더 |
+| `VT_WEBHOOK_URL` | (없음) | 웹훅을 받을 주소(비우면 웹훅 연동 꺼짐) |
+| `VT_WEBHOOK_TIMEOUT` | `5` | 웹훅 응답 제한(초) |
 
 첫 전사 때 모델을 내려받는다(Hugging Face, 무료). 이후에는 로컬 캐시만 쓴다.
 
@@ -363,11 +415,12 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 (단어 타임스탬프·경계 보정), `docs/verification-issue-8.md`(다국어·언어 검출),
 `docs/verification-issue-6.md`(화자 구분), `docs/verification-issue-11.md`(내보내기),
 `docs/verification-issue-9.md`(번역), `docs/verification-issue-10.md`(편집기),
-`docs/verification-issue-12.md`(검색·보관함), `docs/verification-issue-13.md`(요약)에 결과를 남겼다.
+`docs/verification-issue-12.md`(검색·보관함), `docs/verification-issue-13.md`(요약),
+`docs/verification-issue-14.md`(노트 연동·공유)에 결과를 남겼다.
 편집기는 실제 Chromium으로 화면까지 확인한다(파형 픽셀 검사, 클릭 → 재생 위치, 되돌리기).
 
 ## 범위
 
 이 단계는 파일 전사(#4), 실시간 마이크(#5), 엔진·장치 선택(#15), 단어 타임스탬프(#7),
 다국어·언어 자동 검출(#8), 화자 구분(#6), 내보내기(#11), 번역(#9), 편집기(#10),
-검색·보관함(#12), 요약(#13)을 다룬다.
+검색·보관함(#12), 요약(#13), 노트 연동·공유(#14)를 다룬다.
