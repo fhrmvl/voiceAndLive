@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 
 from .config import Settings
 from .engine import Engine, build_engine
 from .jobs import JobStore, run_job_async
 from .media import MediaError, check_supported, extension_of
+from .stream import SessionStore, StreamTranscriber
 
 _CHUNK = 1024 * 1024
 
@@ -19,6 +20,8 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
     settings = settings or Settings()
     app = FastAPI(title="voicetotext", version="0.1.0", description="무료·로컬 음성전사 API")
     store = JobStore(settings)
+    sessions = SessionStore()
+    app.state.sessions = sessions
 
     def get_engine() -> Engine:
         # 엔진은 첫 전사 때 만들고 재사용한다(모델 로딩이 비싸다).
@@ -89,6 +92,84 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         if job.state != "done":
             return JSONResponse(status_code=409, content={"id": job.id, "state": job.state, "progress": job.progress})
         return {"id": job.id, "state": job.state, "text": job.transcript}
+
+    @app.get("/sessions/{session_id}/transcript")
+    def get_session(session_id: str):
+        session = sessions.get(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail="그런 세션이 없습니다.")
+        return session.as_dict()
+
+    @app.websocket("/stream")
+    async def stream(websocket: WebSocket):
+        """마이크 오디오(16kHz 모노 PCM16)를 받아 부분·확정 전사문을 돌려준다.
+
+        클라이언트가 먼저 ``{"session_id": str|null}`` JSON을 보내 세션을 연다.
+        서버는 ``{"type": "ready", "session_id": ...}``로 답한 뒤,
+        binary 프레임을 오디오로 받고 발화가 확정될 때마다
+        ``{"type": "final", "segment": {...}, "text": ...}``을 보낸다.
+        """
+        await websocket.accept()
+        session = None
+        streamer = None
+        try:
+            hello = await websocket.receive_json()
+            session = sessions.get_or_create(hello.get("session_id"))
+            try:
+                active = get_engine()
+            except MediaError as exc:
+                await websocket.send_json({"type": "error", "detail": str(exc)})
+                await websocket.close(code=1011)
+                return
+            streamer = StreamTranscriber(session, active, settings)
+            await websocket.send_json(
+                {
+                    "type": "ready",
+                    "session_id": session.session_id,
+                    "segments": [s.as_dict() for s in session.segments],
+                    "text": session.transcript(),
+                }
+            )
+
+            while True:
+                message = await websocket.receive()
+                if message["type"] == "websocket.disconnect":
+                    break
+                if (audio := message.get("bytes")) is not None:
+                    for segment in streamer.feed(audio):
+                        await websocket.send_json(
+                            {
+                                "type": "final",
+                                "segment": segment.as_dict(),
+                                "text": session.transcript(),
+                            }
+                        )
+                    partial = streamer.interim()
+                    if partial:
+                        await websocket.send_json(
+                            {"type": "interim", "text": partial, "session_text": session.transcript()}
+                        )
+                elif message.get("text"):
+                    payload = message["text"]
+                    if payload.strip() in {"stop", "close"}:
+                        for segment in streamer.flush():
+                            await websocket.send_json(
+                                {
+                                    "type": "final",
+                                    "segment": segment.as_dict(),
+                                    "text": session.transcript(),
+                                }
+                            )
+                        await websocket.send_json({"type": "closed", "text": session.transcript()})
+                        break
+        except WebSocketDisconnect:
+            pass
+        finally:
+            # 연결이 끊겨도 세션의 확정 전사문은 남는다(재연결 시 이어 받는다).
+            try:
+                await websocket.close()
+            except RuntimeError:
+                pass
 
     return app
 
