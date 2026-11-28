@@ -11,6 +11,8 @@ dependencies = [
   "fastapi>=0.115",
   "uvicorn[standard]>=0.30",
   "python-multipart>=0.0.9",
+  # 화자 구분 기본 경로(군집화)가 numpy를 쓴다. 기본값이 켜져 있으므로 필수다.
+  "numpy>=1.26",
 ]
 
 [project.optional-dependencies]

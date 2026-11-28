@@ -8,7 +8,7 @@
    화자 임베딩(speechbrain ECAPA, 무료·Apache-2.0)을 뽑아 군집화한다. 화자 수를
    모르면 실루엣 점수로 추정한다.
 
-두 경로 모두 결과를 ``SpeakerTurn(start, end, speaker)`` 목록으로 돌려주므로，
+두 경로 모두 결과를 ``SpeakerTurn(start, end, speaker)`` 목록으로 돌려주므로
 전사 세그먼트와의 매칭은 한 곳에서만 한다.
 """
 
