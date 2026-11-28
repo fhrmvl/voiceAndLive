@@ -13,6 +13,7 @@ from typing import Protocol
 from .config import Settings
 from .devices import resolve_device
 from .media import MediaError
+from .words import Word
 
 log = logging.getLogger("voicetotext.engine")
 
@@ -27,6 +28,10 @@ class Engine(Protocol):
 
     def transcribe(self, wav_path: Path) -> str:
         """16k 모노 wav 한 파일을 전사해 텍스트를 돌려준다."""
+        ...
+
+    def transcribe_words(self, wav_path: Path) -> list:
+        """단어별 시각까지 돌려준다(없으면 빈 목록)."""
         ...
 
 
@@ -80,6 +85,22 @@ class FasterWhisperEngine:
         segments, _info = model.transcribe(str(wav_path), vad_filter=False, beam_size=1)
         return " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
 
+    def transcribe_words(self, wav_path: Path) -> list[Word]:
+        """faster-whisper의 word_timestamps로 단어별 시각을 받는다."""
+        model = self._load()
+        segments, _info = model.transcribe(
+            str(wav_path), vad_filter=False, beam_size=1, word_timestamps=True
+        )
+        words: list[Word] = []
+        for seg in segments:
+            for w in getattr(seg, "words", None) or []:
+                text = str(w.word).strip()
+                if text:
+                    words.append(
+                        Word(text, float(w.start), float(w.end), getattr(w, "probability", None))
+                    )
+        return words
+
 
 class OpenAIWhisperEngine:
     name = "openai-whisper"
@@ -121,6 +142,25 @@ class OpenAIWhisperEngine:
         model = self._load()
         result = model.transcribe(str(wav_path), fp16=self.device != "cpu", verbose=False)
         return str(result.get("text", "")).strip()
+
+    def transcribe_words(self, wav_path: Path) -> list[Word]:
+        """openai-whisper의 word_timestamps 옵션을 쓴다."""
+        model = self._load()
+        result = model.transcribe(
+            str(wav_path),
+            fp16=self.device != "cpu",
+            verbose=False,
+            word_timestamps=True,
+        )
+        words: list[Word] = []
+        for seg in result.get("segments", []):
+            for w in seg.get("words", []) or []:
+                text = str(w.get("word", "")).strip()
+                if text:
+                    words.append(
+                        Word(text, float(w["start"]), float(w["end"]), w.get("probability"))
+                    )
+        return words
 
 
 class WhisperCppEngine:

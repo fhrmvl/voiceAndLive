@@ -34,11 +34,33 @@ curl http://127.0.0.1:8000/jobs/<id>/transcript
 | `GET` | `/capabilities` | 엔진·장치·모델 등급별 디스크 사용량 |
 | `POST` | `/jobs` | 파일 업로드 → 작업 생성 (`202`) |
 | `GET` | `/jobs/{id}` | 상태·진행률 조회 |
-| `GET` | `/jobs/{id}/transcript` | 완료된 전사문 (`409`면 아직 진행 중/실패) |
+| `GET` | `/jobs/{id}/transcript` | 완료된 전사문 + `words` 배열 (`409`면 아직 진행 중/실패) |
+| `GET` | `/jobs/{id}/words` | 단어 타임스탬프만 (`[{word, start, end, confidence}]`) |
 | `WS` | `/stream` | 마이크 오디오 실시간 전사 |
 | `GET` | `/sessions/{id}/transcript` | 스트리밍 세션의 확정 전사문 |
 
 작업 상태: `queued → running → done | failed`.
+
+## 단어 타임스탬프
+
+`/jobs/{id}/transcript`는 `text`와 함께 `words`를 준다. 시각은 초 단위이고 파일 시작 기준이다.
+
+```json
+{
+  "text": "the quick brown fox",
+  "words": [
+    {"word": "the", "start": 0.0, "end": 0.34, "confidence": 0.3281},
+    {"word": "quick", "start": 0.832, "end": 1.22, "confidence": 0.6887}
+  ]
+}
+```
+
+- 시간순이고 겹치지 않는다(`end ≤ 다음 start`). 파일 길이를 넘는 시각은 잘라 낸다.
+- Whisper의 단어 시각은 단어 사이 침묵을 다음 단어에 붙여 이르다. 그래서 VAD(무료 Silero,
+  없으면 에너지 VAD)로 발화 구간을 찾아 단어 시작을 실제 발화 지점으로 옮긴다.
+  실측 평균 오차 23ms·최대 101ms(보정 전 362ms·최대 720ms).
+- `whisper.cpp` 엔진은 단어 시각을 주지 않는다. 이때 `words`는 빈 배열이고 `text`만 나온다.
+
 
 ## 실시간 전사 (`/stream`)
 
@@ -94,9 +116,10 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 ```
 
 실제 엔진 검증은 `docs/verification-issue-4.md`(파일 전사), `docs/verification-issue-5.md`(실시간),
-`docs/verification-issue-15.md`(엔진 3종·장치 감지·오프라인)에 결과를 남겼다.
+`docs/verification-issue-15.md`(엔진 3종·장치 감지·오프라인), `docs/verification-issue-7.md`
+(단어 타임스탬프·경계 보정)에 결과를 남겼다.
 
 ## 범위
 
-이 단계는 파일 전사(#4), 실시간 마이크(#5), 엔진·장치 선택(#15)을 다룬다.
-화자 분리(#6), 단어 타임스탬프(#7), 내보내기(#11)는 후속 이슈다.
+이 단계는 파일 전사(#4), 실시간 마이크(#5), 엔진·장치 선택(#15), 단어 타임스탬프(#7)를 다룬다.
+화자 분리(#6), 내보내기(#11)는 후속 이슈다.
