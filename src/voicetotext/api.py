@@ -398,6 +398,39 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
             raise HTTPException(status_code=404, detail="그 언어로 번역한 적이 없습니다.")
         return {"id": job.id, **job.translations[code]}
 
+    @app.post("/jobs/{job_id}/summarize")
+    def summarize_job_route(job_id: str):
+        """전사문을 로컬 소형 모델로 요약한다(Issue #13).
+
+        요약·주제·결정사항·할 일(근거 문장 포함)·감정을 돌려주고, 보관 폴더에
+        남겨 이후 다시 조회할 수 있게 한다. 외부 API는 부르지 않는다(AC-4).
+        """
+        from .summarize import SummaryError, save_summary, summarize_job
+
+        job = _done_job_or_error(store, job_id, settings)
+        if not isinstance(job, Job):
+            return job
+        try:
+            result = summarize_job(job, settings)
+        except SummaryError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        payload = result.as_dict()
+        saved_at = save_summary(settings, job_id, payload)
+        return {"id": job.id, **payload, "saved_at": saved_at}
+
+    @app.get("/jobs/{job_id}/summary")
+    def get_summary(job_id: str):
+        """이미 만든 요약을 다시 조회한다(없으면 404)."""
+        from .summarize import load_summary
+
+        job = _done_job_or_error(store, job_id, settings)
+        if not isinstance(job, Job):
+            return job
+        found = load_summary(settings, job_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail="아직 요약하지 않았습니다")
+        return {"id": job.id, **found}
+
     @app.get("/jobs/{job_id}/export/{fmt}")
     def export_job(job_id: str, fmt: str):
         """전사 결과를 SRT·WebVTT·TXT·JSON 파일로 내려받는다(Issue #11).

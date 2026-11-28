@@ -61,3 +61,14 @@ class Settings:
         "yes",
         "on",
     }
+    # 요약(Issue #13): ollama(기본, 로컬 서버) · llamacpp(자체 서버) · none
+    summarizer: str = os.environ.get("VT_SUMMARIZER", "ollama")
+    summarize_model: str = os.environ.get("VT_SUMMARIZE_MODEL", "qwen2.5:1.5b-instruct")
+    summarize_url: str = os.environ.get("VT_SUMMARIZE_URL", "http://127.0.0.1:11434")
+    summarize_llamacpp_url: str = os.environ.get(
+        "VT_SUMMARIZE_LLAMACPP_URL", "http://127.0.0.1:8080"
+    )
+    summarize_timeout: float = float(os.environ.get("VT_SUMMARIZE_TIMEOUT", "300"))
+    # 한 번에 모델에 넣는 글자 수 — 넘으면 나눠 요약하고 합친다.
+    # 1.5B급 소형 모델은 6000자에서 JSON 형식을 잃었다(검증에서 실제 발생).
+    summarize_chunk_chars: int = _int("VT_SUMMARIZE_CHUNK_CHARS", 2500)
