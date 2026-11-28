@@ -1,0 +1,87 @@
+{
+  "schema_version": "1.0.0",
+  "registry_id": "gitlab-issue-label-projection",
+  "platform": "gitlab",
+  "entity": "issue-projection",
+  "authority": "product/standards/core.platform.label-projection/standard.md",
+  "authority_id": "core.platform.label-projection@1.0.0",
+  "source_of_truth": "canonical-contract-and-taxonomy",
+  "derived_only": true,
+  "namespace_separator": "::",
+  "native_scoped_labels": true,
+  "default_policy": {
+    "model": "owner-only",
+    "expected_label_set": [
+      "agent::<workflow.owner>"
+    ],
+    "ownership_label": {
+      "namespace_id": "agent",
+      "value_pattern": "^agent::[A-Z0-9]{4}$",
+      "cardinality": "single",
+      "source_field": "workflow.owner"
+    },
+    "non_default_axes": [
+      {
+        "axis": "type",
+        "surface": "contract-only"
+      },
+      {
+        "axis": "primary_component",
+        "surface": "contract-only"
+      },
+      {
+        "axis": "components",
+        "surface": "contract-only"
+      },
+      {
+        "axis": "quality_attributes",
+        "surface": "contract-only"
+      },
+      {
+        "axis": "priority",
+        "surface": "contract-only"
+      },
+      {
+        "axis": "severity",
+        "surface": "contract-only"
+      },
+      {
+        "axis": "risk_level",
+        "surface": "contract-only"
+      },
+      {
+        "axis": "workflow.state",
+        "surface": "status"
+      }
+    ]
+  },
+  "policy_extension": {
+    "schema": "product/standards/core.platform.label-projection/label-projection-project-policy.schema.json",
+    "bundled_default": false,
+    "scope": "validated-only",
+    "ownership_invariant": "unweakenable",
+    "constraint": "validated project-specific policy instance only; cannot remove or lower the default ownership invariant"
+  },
+  "projection_policies": {
+    "provisioning": "explicit-authorized-operation",
+    "owner_label": "create-or-replace",
+    "non_owner_labels": "never-create",
+    "update_replacement": "managed-set-replace-on-authorized-apply",
+    "unmanaged_labels": "preserve-and-report",
+    "read_back": "quarantine-on-mismatch",
+    "drift_promotion": "forbidden"
+  },
+  "managed_set_policy": {
+    "unknown_namespace": "reject-for-managed-output",
+    "local_unmanaged": "preserve-and-report",
+    "deprecated_write": "reject",
+    "read_back_mismatch": "quarantine",
+    "partial_apply": "recovery-required"
+  },
+  "parity": {
+    "canonical_source_identity": "identical",
+    "semantic_disposition": "identical",
+    "representation": "platform-native",
+    "unsupported_loss": "explicit"
+  }
+}

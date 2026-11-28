@@ -1,0 +1,11 @@
+# Target Architecture Traceability (seed template)
+# decision -> foundation -> downstream realization 방향의 lineage를 기록한다.
+# 구조: traceability[] = { source, target, kind, state }
+schema_version: 1.0.0
+surface: development
+ownership: target-after-materialization
+traceability:
+  - source: <decision-id>
+    target: <foundation-path-or-id>
+    kind: <decision-to-foundation | foundation-to-downstream>
+    state: <recorded | realized | broken>

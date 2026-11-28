@@ -1,0 +1,13 @@
+schema_version: 1.0.0
+id: target-project-development
+role: target-local-development-selection
+status: seed
+selected_guidelines:
+  - ../guidelines/project.md
+artifact_roots:
+  research: ../research
+  architecture: ../architecture
+  design: ../design
+extension_policy:
+  target_may_extend: true
+  silent_override_of_product_authority: false

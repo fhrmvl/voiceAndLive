@@ -1,0 +1,11 @@
+# Target Architecture Invariants (seed template)
+# 각 invariant은 machine-checkable한 closed set이어야 한다.
+# 구조: invariants[] = { id, statement, check, closure }
+schema_version: 1.0.0
+surface: development
+ownership: target-after-materialization
+invariants:
+  - id: <invariant-id>
+    statement: <machine-checkable statement>
+    check: <how the check resolves: path predicate / closed-set predicate / validator>
+    closure: <affected lane and fail-closed behavior on violation>
