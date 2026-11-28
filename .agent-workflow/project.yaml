@@ -1,0 +1,12 @@
+{
+  "binding_type": "project-binding",
+  "project_id": "voicetotext",
+  "sources": [
+    {
+      "scope_class": "project",
+      "source_id": "workflow",
+      "selector": {"kind": "manifest-digest", "value": "sha256:87e45ea62018f91726df23d53135017666b889aed62574005361f88c03f1f811"}
+    }
+  ],
+  "consumers": ["agent-workflow", "agents", "common", "gitlab", "openwebui", "runtime"]
+}

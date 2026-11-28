@@ -1,0 +1,17 @@
+{
+  "lock_type": "resolved-project-lock",
+  "project_id": "voicetotext",
+  "binding_digest": "sha256:37508043f97d2099cb00a7c49ea2b7dca97eed70a78b0cdeacdfbfc1103341bf",
+  "resolver": {"id": "bootstrap", "version": "1.0.0"},
+  "sources": [
+    {
+      "scope_class": "project",
+      "source_id": "workflow",
+      "release_version": "1.0.2",
+      "source_revision": "8acf98593d7b71932f659c9019c73a45cf5b85c9",
+      "manifest_digest": "sha256:87e45ea62018f91726df23d53135017666b889aed62574005361f88c03f1f811"
+    }
+  ],
+  "resources": [],
+  "lock_digest": "sha256:458a757aad725f6ea9dece863832ce4bf3cec64a8e87af27ec9e3df1def5800d"
+}

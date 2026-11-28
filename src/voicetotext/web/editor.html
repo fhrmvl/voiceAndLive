@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>편집 — voicetotext</title>
+<style>
+  :root { color-scheme: light dark; --line: #8884; --accent: #2a6df4; --wave: #2a6df4;
+          --sel: #2a6df433; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.5 system-ui, -apple-system, "Apple SD Gothic Neo", sans-serif; }
+  header { position: sticky; top: 0; z-index: 5; backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--line); background: color-mix(in srgb, Canvas 88%, transparent); }
+  .bar { display: flex; align-items: center; gap: 10px; padding: 10px 16px; flex-wrap: wrap; }
+  h1 { font-size: 15px; margin: 0; font-weight: 600; }
+  .grow { flex: 1; }
+  .muted { color: #888; font-size: 13px; }
+  button { font: inherit; padding: 5px 11px; border-radius: 8px; border: 1px solid var(--line);
+    background: transparent; color: inherit; cursor: pointer; }
+  button.primary { border-color: var(--accent); background: var(--accent); color: #fff; }
+  button:disabled { opacity: .45; cursor: default; }
+  #saved { min-width: 74px; text-align: right; }
+  main { display: grid; grid-template-columns: 1fr; }
+  #timeline { position: relative; border-bottom: 1px solid var(--line); cursor: crosshair; }
+  #wave { display: block; width: 100%; height: 96px; }
+  #playhead { position: absolute; top: 0; bottom: 0; width: 1px; background: #e5484d;
+    pointer-events: none; transform: translateX(-1px); }
+  #list { padding: 0; margin: 0; list-style: none; }
+  li.seg { display: grid; grid-template-columns: 84px 1fr auto; gap: 10px; padding: 10px 16px;
+    border-bottom: 1px solid var(--line); align-items: start; }
+  li.seg.active { background: var(--sel); }
+  .time { font-variant-numeric: tabular-nums; color: #888; font-size: 13px; padding-top: 4px;
+    cursor: pointer; }
+  .speaker { font-size: 12px; font-weight: 600; color: var(--accent); }
+  textarea { width: 100%; font: inherit; border: 1px solid transparent; border-radius: 8px;
+    background: transparent; color: inherit; resize: vertical; padding: 3px 6px; min-height: 2.4em; }
+  textarea:focus { border-color: var(--accent); outline: none; background: Canvas; }
+  .tools { display: flex; gap: 4px; opacity: .35; }
+  li.seg:hover .tools, li.seg.active .tools { opacity: 1; }
+  .tools button { padding: 2px 7px; font-size: 13px; }
+  #hint { padding: 8px 16px; border-bottom: 1px solid var(--line); }
+  .empty { padding: 40px 16px; color: #888; }
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <h1 id="title">편집</h1>
+    <span class="muted" id="meta"></span>
+    <span class="grow"></span>
+    <button id="undo" title="되돌리기 (Ctrl+Z)">↶ 되돌리기</button>
+    <button id="redo" title="다시 실행 (Ctrl+Shift+Z)">↷ 다시 실행</button>
+    <span id="saved" class="muted" aria-live="polite"></span>
+  </div>
+</header>
+<div id="hint" class="muted">문장을 고치면 자동으로 저장됩니다. 시각을 눌러 그 지점부터 듣고,
+  문장 아래 <b>나누기</b>·<b>합치기</b>·<b>삭제</b>로 편집합니다.</div>
+<div id="timeline">
+  <canvas id="wave" width="1200" height="96"></canvas>
+  <div id="playhead" hidden></div>
+</div>
+<main>
+  <ul id="list"><li class="empty">불러오는 중…</li></ul>
+</main>
+<audio id="audio" hidden></audio>
+
+<script>
+const jobId = location.pathname.split('/').pop();
+const SAVE_DELAY = 700;        // 입력이 멈춘 뒤 이만큼 지나면 저장한다.
+const POLL_AFTER_SAVE = 2500;  // 저장 시각을 다시 확인하는 간격.
+
+const state = { segments: [], duration: 0, waveform: [], canUndo: false, canRedo: false,
+                active: null, dirty: new Set(), saving: false };
+const el = {
+  title: document.getElementById('title'),
+  meta: document.getElementById('meta'),
+  list: document.getElementById('list'),
+  canvas: document.getElementById('wave'),
+  playhead: document.getElementById('playhead'),
+  audio: document.getElementById('audio'),
+  saved: document.getElementById('saved'),
+  undo: document.getElementById('undo'),
+  redo: document.getElementById('redo'),
+};
+
+function clock(seconds) {
+  const total = Math.max(0, Math.round(seconds));
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+/* ---------- 파형 ---------- */
+function drawWave() {
+  const canvas = el.canvas;
+  const ratio = window.devicePixelRatio || 1;
+  const width = canvas.clientWidth || 900;
+  canvas.width = Math.round(width * ratio);
+  canvas.height = Math.round(96 * ratio);
+  const ctx = canvas.getContext('2d');
+  ctx.scale(ratio, ratio);
+  ctx.clearRect(0, 0, width, canvas.height);
+  const peaks = state.waveform;
+  if (!peaks.length) {
+    ctx.fillStyle = '#8886';
+    ctx.fillRect(0, 47, width, 1);
+    return;
+  }
+  const mid = 48;
+  const step = width / peaks.length;
+  ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--wave').trim() || '#2a6df4';
+  peaks.forEach((peak, index) => {
+    const height = Math.max(1, peak * 44);
+    ctx.fillRect(index * step, mid - height, Math.max(1, step - 0.4), height * 2);
+  });
+}
+
+function drawRegions() {
+  drawWave();
+  // 세그먼트 구간을 옅게 칠해 어디가 어느 문장인지 보이게 한다.
+  const ctx = el.canvas.getContext('2d');
+  const width = el.canvas.clientWidth || 900;
+  if (!state.duration) return;
+  ctx.save();
+  ctx.fillStyle = '#2a6df41a';
+  for (const [index, segment] of state.segments.entries()) {
+    const x = (segment.start / state.duration) * width;
+    const w = ((segment.end - segment.start) / state.duration) * width;
+    ctx.fillRect(x, 0, Math.max(1, w), 96);
+    if (index === state.active) {
+      ctx.fillStyle = '#2a6df433';
+      ctx.fillRect(x, 0, Math.max(1, w), 96);
+      ctx.fillStyle = '#2a6df41a';
+    }
+  }
+  ctx.restore();
+}
+
+function movePlayhead(seconds) {
+  const width = el.canvas.clientWidth || 900;
+  const x = state.duration ? (seconds / state.duration) * width : 0;
+  el.playhead.hidden = false;
+  el.playhead.style.left = `${x}px`;
+}
+
+/* ---------- 목록 ---------- */
+function render() {
+  el.list.textContent = '';
+  if (!state.segments.length) {
+    const empty = document.createElement('li');
+    empty.className = 'empty';
+    empty.textContent = '편집할 문장이 없습니다.';
+    el.list.append(empty);
+    return;
+  }
+  state.segments.forEach((segment, index) => {
+    const li = document.createElement('li');
+    li.className = 'seg' + (index === state.active ? ' active' : '');
+    li.dataset.index = index;
+    // 구간 시각을 DOM에도 남긴다 — 화면 검사·접근성 도구가 읽는다.
+    li.dataset.start = String(segment.start);
+    li.dataset.end = String(segment.end);
+
+    const time = document.createElement('div');
+    time.className = 'time';
+    time.textContent = clock(segment.start);
+    time.dataset.start = String(segment.start);
+    time.title = '이 지점부터 재생';
+    time.addEventListener('click', () => playFrom(segment.start, index));
+    // 시각은 키보드로도 누를 수 있어야 한다(AC-4).
+    time.tabIndex = 0;
+    time.setAttribute('role', 'button');
+    time.setAttribute('aria-label', `${clock(segment.start)}부터 재생`);
+    time.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        playFrom(segment.start, index);
+      }
+    });
+
+    const body = document.createElement('div');
+    if (segment.speaker) {
+      const speaker = document.createElement('div');
+      speaker.className = 'speaker';
+      speaker.textContent = segment.speaker_name || segment.speaker;
+      body.append(speaker);
+    }
+    const area = document.createElement('textarea');
+    area.value = segment.text;
+    area.rows = Math.min(6, Math.max(1, Math.ceil(segment.text.length / 54)));
+    area.addEventListener('input', () => queueSave(index, area.value, area));
+    area.addEventListener('focus', () => {
+      state.active = index;
+      drawRegions();
+      for (const node of el.list.children) {
+        node.classList.toggle('active', Number(node.dataset.index) === index);
+      }
+    });
+    body.append(area);
+
+    const tools = document.createElement('div');
+    tools.className = 'tools';
+    tools.append(
+      tool('나누기', '재생 위치에서 나눕니다', () => splitAt(index)),
+      tool('합치기', '다음 문장과 합칩니다', () => apply({ operation: 'merge', index })),
+      tool('삭제', '이 문장을 지웁니다', () => apply({ operation: 'delete', index })),
+    );
+    li.append(time, body, tools);
+    el.list.append(li);
+  });
+  syncButtons();
+}
+
+function syncButtons() {
+  // 조용한 저장(자동 저장)에서는 render를 건너뛰므로 버튼 상태를 따로 맞춘다.
+  el.undo.disabled = !state.canUndo;
+  el.redo.disabled = !state.canRedo;
+}
+
+function tool(label, title, handler) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = label;
+  button.title = title;
+  button.addEventListener('click', handler);
+  return button;
+}
+
+/* ---------- 서버 ---------- */
+async function load() {
+  const response = await fetch(`/jobs/${jobId}/edit`);
+  if (!response.ok) {
+    const detail = await response.json().catch(() => ({}));
+    el.list.textContent = '';
+    const empty = document.createElement('li');
+    empty.className = 'empty';
+    empty.textContent = detail.detail || '편집할 수 없는 작업입니다.';
+    el.list.append(empty);
+    el.meta.textContent = response.status === 404 ? '없는 작업' : '아직 준비되지 않음';
+    return;
+  }
+  const data = await response.json();
+  state.segments = data.segments;
+  state.duration = data.duration_seconds;
+  state.waveform = data.waveform || [];
+  state.canUndo = data.can_undo;
+  state.canRedo = data.can_redo;
+  for (const segment of state.segments) {
+    if (segment.speaker && data.labels && data.labels[segment.speaker]) {
+      segment.speaker_name = data.labels[segment.speaker];
+    }
+  }
+  el.title.textContent = data.filename || '편집';
+  el.meta.textContent = `${state.segments.length}개 문장 · ${clock(state.duration)}`;
+  if (data.audio_url) {
+    el.audio.src = data.audio_url;
+    el.audio.preload = 'metadata';
+  }
+  render();
+  requestAnimationFrame(drawRegions);
+  el.saved.textContent = '';
+}
+
+function queueSave(index, text, area) {
+  const segment = state.segments[index];
+  if (segment) segment.text = text;
+  area.rows = Math.min(6, Math.max(1, Math.ceil(text.length / 54)));
+  clearTimeout(area._timer);
+  area._timer = setTimeout(() => {
+    apply({ operation: 'text', index, text }, { silent: true });
+  }, SAVE_DELAY);
+}
+
+async function apply(payload, options = {}) {
+  if (state.saving) {
+    // 저장 중이면 잠시 뒤 다시 — 편집이 사라지지 않게 한다.
+    setTimeout(() => apply(payload, options), 300);
+    return;
+  }
+  state.saving = true;
+  el.saved.textContent = '저장 중…';
+  try {
+    const response = await fetch(`/jobs/${jobId}/edit`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || '저장하지 못했습니다');
+    const previousActive = state.active;
+    state.segments = data.segments;
+    state.canUndo = data.can_undo;
+    state.canRedo = data.can_redo;
+    state.active = Math.min(previousActive ?? 0, state.segments.length - 1);
+    if (!options.silent) render();
+    syncButtons();
+    el.meta.textContent = `${state.segments.length}개 문장 · ${clock(state.duration)}`;
+    el.saved.textContent = '저장됨';
+    drawRegions();
+    verifySaved(data.saved_at);
+  } catch (error) {
+    el.saved.textContent = '저장 실패';
+    el.saved.title = error.message;
+    // 서버에 반영되지 않았으므로 화면을 서버 상태로 되돌린다.
+    if (!options.silent) await load();
+  } finally {
+    state.saving = false;
+  }
+}
+
+/* 저장 응답을 그대로 믿지 않고 서버에 다시 물어 확인한다(AC-1). */
+async function verifySaved(savedAt) {
+  setTimeout(async () => {
+    const info = await fetch(`/jobs/${jobId}/edit`).then((r) => r.json()).catch(() => null);
+    if (!info) { el.saved.textContent = '확인 실패'; return; }
+    el.saved.textContent = info.segments ? '저장됨' : '저장 안 됨';
+    el.saved.title = savedAt ? new Date(savedAt * 1000).toLocaleTimeString() : '';
+  }, POLL_AFTER_SAVE);
+}
+
+/* ---------- 재생 ---------- */
+function seekTo(seconds) {
+  // 메타데이터가 오기 전에 currentTime을 지정하면 브라우저가 무시한다(0으로 되돌아간다).
+  // 그래서 로드가 끝난 뒤에 옮긴다 — 검색에서 `?t=`로 들어올 때 바로 이 경우다.
+  const apply = () => {
+    try { el.audio.currentTime = seconds; } catch (_) { /* 아직 못 옮김 */ }
+  };
+  if (el.audio.readyState >= 1) apply();
+  else el.audio.addEventListener('loadedmetadata', apply, { once: true });
+  movePlayhead(seconds);
+}
+
+function playFrom(seconds, index) {
+  state.active = index;
+  if (index !== undefined) {
+    for (const node of el.list.children) {
+      node.classList.toggle('active', Number(node.dataset.index) === index);
+    }
+  }
+  drawRegions();
+  if (!el.audio.src) { movePlayhead(seconds); return; }
+  seekTo(seconds);
+  el.audio.play().catch(() => {});
+}
+
+el.audio.addEventListener('timeupdate', () => movePlayhead(el.audio.currentTime));
+el.canvas.addEventListener('click', (event) => {
+  if (!state.duration) return;
+  const rect = el.canvas.getBoundingClientRect();
+  const ratio = (event.clientX - rect.left) / rect.width;
+  const seconds = Math.max(0, Math.min(state.duration, ratio * state.duration));
+  const index = state.segments.findIndex((s) => seconds >= s.start && seconds < s.end);
+  playFrom(seconds, index >= 0 ? index : undefined);
+});
+
+function splitAt(index) {
+  const segment = state.segments[index];
+  if (!segment) return;
+  const current = el.audio.currentTime;
+  let at = current > segment.start + 0.05 && current < segment.end - 0.05
+    ? current
+    : (segment.start + segment.end) / 2;
+  apply({ operation: 'split', index, at: Number(at.toFixed(3)) });
+}
+
+/* ---------- 단축키 ---------- */
+document.addEventListener('keydown', (event) => {
+  const typing = ['TEXTAREA', 'INPUT'].includes(document.activeElement.tagName);
+  const meta = event.metaKey || event.ctrlKey;
+  if (!meta) return;
+  if (event.key.toLowerCase() === 'z' && !typing) {
+    event.preventDefault();
+    apply({ operation: event.shiftKey ? 'redo' : 'undo' });
+  }
+});
+el.undo.addEventListener('click', () => apply({ operation: 'undo' }));
+el.redo.addEventListener('click', () => apply({ operation: 'redo' }));
+window.addEventListener('resize', () => requestAnimationFrame(drawRegions));
+
+// 검색 결과에서 넘어올 때 `?t=12.5`처럼 시각을 받으면 그 지점부터 들려준다(Issue #12).
+const jumpTo = parseFloat(new URLSearchParams(location.search).get('t') || '');
+
+load().then(() => {
+  if (!Number.isFinite(jumpTo) || !state.duration) return;
+  const seconds = Math.max(0, Math.min(jumpTo, state.duration));
+  const index = state.segments.findIndex((s) => seconds >= s.start && seconds < s.end);
+  playFrom(seconds, index >= 0 ? index : undefined);
+  const target = el.list.children[index >= 0 ? index : 0];
+  if (target) target.scrollIntoView({ block: 'center' });
+});
+</script>
+</body>
+</html>

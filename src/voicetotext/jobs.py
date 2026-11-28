@@ -1,0 +1,371 @@
+"""전사 작업(job) 저장소와 처리기.
+
+작업 상태: queued → running → done | failed. 진행률은 0~100 정수.
+"""
+
+from __future__ import annotations
+
+import logging
+import shutil
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .config import Settings
+from .engine import Engine
+from .language import language_info, normalize_language
+from .media import MediaError, cut_chunk, extract_audio, plan_chunks, probe_duration
+from .words import clamp_words, refine_words, shift_words, transcribe_words
+
+
+@dataclass
+class Job:
+    id: str
+    filename: str
+    state: str = "queued"
+    progress: int = 0
+    transcript: str = ""
+    words: list[dict] = field(default_factory=list)
+    language: str | None = None
+    language_probability: float | None = None
+    detected_language: str | None = None
+    detection_skipped: bool = False
+    segments: list[dict] = field(default_factory=list)
+    speaker_labels: dict[str, str] = field(default_factory=dict)
+    diarization: dict = field(default_factory=dict)
+    # 번역 결과 — 대상 언어 코드 → Translation.as_dict() (Issue #9)
+    translations: dict[str, dict] = field(default_factory=dict)
+    error: str = ""
+    duration_seconds: float = 0.0
+    # 편집 화면(Issue #10) — data_dir에 남긴 재생용 오디오. 없으면 None.
+    audio_path: str | None = None
+    segments_saved_at: float | None = None
+    created_at: float = field(default_factory=time.time)
+
+    def as_dict(self, *, include_transcript: bool = True) -> dict:
+        data = {
+            "id": self.id,
+            "filename": self.filename,
+            "state": self.state,
+            "progress": self.progress,
+            "duration_seconds": round(self.duration_seconds, 3),
+            "created_at": self.created_at,
+        }
+        if self.error:
+            data["error"] = self.error
+        if include_transcript:
+            data["transcript"] = self.transcript
+            data["words"] = list(self.words)
+            data["segments"] = [dict(s) for s in self.segments]
+        return data
+
+    def speaker_list(self) -> list[dict]:
+        """세그먼트에 등장한 화자와 표시 이름(Issue #6 AC-3)."""
+        seen: list[str] = []
+        for segment in self.segments:
+            speaker = segment.get("speaker")
+            if speaker and speaker not in seen:
+                seen.append(speaker)
+        return [
+            {
+                "speaker": name,
+                "label": self.speaker_labels.get(name, name),
+                "segments": sum(1 for s in self.segments if s.get("speaker") == name),
+            }
+            for name in seen
+        ]
+
+    def language_dict(self, threshold: float = 0.5) -> dict:
+        """언어 정보만 따로(Issue #8) — 한 번의 전사 결과로 채운다.
+
+        사용자가 언어를 지정했으면 ``detection_skipped``가 참이고 검출값은 비운다(AC-2).
+        """
+        info = language_info(
+            self.language if self.detection_skipped else None,
+            self.detected_language,
+            self.language_probability,
+            threshold,
+        )
+        return info.as_dict()
+
+
+class JobStore:
+    """메모리 저장소. 작업별 작업 폴더를 만들고 끝나면 정리한다."""
+
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
+        self._jobs: dict[str, Job] = {}
+        self._lock = threading.Lock()
+        Path(settings.work_dir).mkdir(parents=True, exist_ok=True)
+
+    def new_job(self, filename: str) -> Job:
+        job = Job(id=uuid.uuid4().hex, filename=filename)
+        with self._lock:
+            self._jobs[job.id] = job
+        return job
+
+    def get(self, job_id: str) -> Job | None:
+        with self._lock:
+            return self._jobs.get(job_id)
+
+    def update(self, job_id: str, **changes) -> None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return
+            for key, value in changes.items():
+                setattr(job, key, value)
+
+    def job_dir(self, job_id: str) -> Path:
+        path = Path(self._settings.work_dir) / job_id
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def discard(self, job_id: str) -> None:
+        shutil.rmtree(Path(self._settings.work_dir) / job_id, ignore_errors=True)
+
+
+def hint_text(settings: Settings) -> str | None:
+    """설정에서 어휘 힌트 문자열을 만든다(Issue #8 AC-3)."""
+    from .hints import build_hint, parse_hints
+    from .hintpolicy import normalize_policy
+
+    if normalize_policy(settings.hint_policy) == "off":
+        return None
+    return build_hint(parse_hints(settings.language_hints))
+
+
+def _hints(settings: Settings) -> list[str]:
+    """``auto``·``always`` 정책에서 쓸 어휘 목록(힌트가 꺼져 있으면 빈 목록)."""
+    from .hints import parse_hints
+    from .hintpolicy import normalize_policy
+
+    if normalize_policy(settings.hint_policy) == "off":
+        return []
+    return parse_hints(settings.language_hints)
+
+
+def _transcribe_with_policy(
+    engine, chunk_path, language, settings, hints: list[str]
+) -> tuple[list[dict] | None, object]:
+    """어휘 힌트 정책에 따라 한 구간을 전사한다(Issue #8 AC-3).
+
+    ``auto``는 힌트를 붙여 전사하고, 결과가 힌트 단어로 뒤덮였을 때만(힌트가
+    문장을 잠식) 힌트 없이 한 번 더 돌린다. 힌트가 잘 맞으면 두 번 돌지 않는다.
+    """
+    from .hintpolicy import hint_dominated, normalize_policy, pick
+
+    policy = normalize_policy(settings.hint_policy)
+    hint = hint_text(settings)
+    if policy == "off" or not hint:
+        return transcribe_words(engine, chunk_path, language, "")
+
+    hinted_words, hinted = transcribe_words(engine, chunk_path, language, hint)
+    if policy != "auto" or hinted is None or not hint_dominated(hinted.text, hints):
+        return hinted_words, hinted
+
+    # 힌트가 문장을 어휘 목록으로 바꿔 버렸다 — 힌트 없이 다시 전사해 나은 쪽을 쓴다.
+    plain_words, plain = transcribe_words(engine, chunk_path, language, "")
+    if plain is None:
+        return hinted_words, hinted
+    chosen_hint, chosen_text = pick([(hint, hinted.text), ("", plain.text)], hints)
+    if chosen_hint == "" and chosen_text == plain.text:
+        return plain_words, plain
+    return hinted_words, hinted
+
+
+def _finish_speakers(
+    store: JobStore,
+    settings: Settings,
+    job_id: str,
+    audio: Path,
+    duration: float,
+    num_speakers: int | None,
+    enabled: bool,
+) -> None:
+    """단어 시각을 세그먼트로 묶고 화자 라벨을 붙인다(Issue #6).
+
+    화자 분리가 실패해도 전사 자체는 살린다 — 라벨 없이 끝내고 사유만 남긴다.
+    """
+    from .diarize import assign_speakers, diarize
+    from .segments import build_segments
+
+    job = store.get(job_id)
+    if job is None:
+        return
+    segments = build_segments(job.words)
+    if not enabled or not segments:
+        store.update(job_id, segments=segments)
+        return
+    try:
+        result = diarize(
+            audio,
+            num_speakers=num_speakers,
+            method=settings.diarization,
+            token=settings.hf_token or None,
+        )
+    except Exception as exc:  # 모델·토큰 문제 — 전사는 유지한다
+        store.update(
+            job_id,
+            segments=segments,
+            diarization={"method": settings.diarization, "speakers": 0, "error": str(exc)},
+        )
+        return
+    assign_speakers(segments, result.turns)
+    store.update(
+        job_id,
+        segments=segments,
+        diarization={**result.as_dict(), "turns": [t.as_dict() for t in result.turns]},
+    )
+
+
+def run_job(
+    store: JobStore,
+    settings: Settings,
+    engine: Engine,
+    job_id: str,
+    upload: Path,
+    language: str | None = None,
+    num_speakers: int | None = None,
+    diarize: bool = True,
+) -> None:
+    """업로드 파일 하나를 끝까지 처리한다. 예외는 job.error로 남긴다.
+
+    ``language``가 ``None``이면 첫 구간에서 엔진이 언어를 검출하고, 그 언어를
+    나머지 구간에도 고정한다(긴 파일에서 구간마다 언어가 튀는 것을 막는다).
+    """
+    workdir = store.job_dir(job_id)
+    try:
+        store.update(job_id, state="running", progress=0, error="")
+        duration = probe_duration(upload)
+        store.update(job_id, duration_seconds=duration)
+
+        audio = extract_audio(upload, workdir / "audio.wav", settings.sample_rate)
+        chunks = plan_chunks(duration, settings.chunk_seconds)
+
+        requested = normalize_language(language)
+        store.update(job_id, detection_skipped=requested is not None)
+        hints = _hints(settings)
+
+        parts: list[str] = []
+        words: list[dict] = []
+        pinned = requested
+        for index, (start, length) in enumerate(chunks):
+            chunk_path = workdir / f"chunk-{index:04d}.wav"
+            if len(chunks) == 1:
+                chunk_path = audio
+            else:
+                cut_chunk(audio, chunk_path, start, length, settings.sample_rate)
+            segment_words, result = _transcribe_with_policy(
+                engine, chunk_path, pinned, settings, hints
+            )
+            if result is not None and index == 0:
+                # 언어는 첫 구간에서만 정하고 나머지 구간에 고정한다(AC-1).
+                if pinned is None:
+                    pinned = result.language
+                store.update(
+                    job_id,
+                    language=result.language or pinned,
+                    detected_language=result.language if result.detected else None,
+                    language_probability=result.language_probability,
+                )
+            if segment_words is None:
+                # 단어 시각을 못 주는 엔진: 텍스트만 받고 words는 비워 둔다.
+                if result is not None and result.text:
+                    parts.append(result.text)
+            else:
+                if segment_words:
+                    # Whisper 단어 시각은 침묵을 다음 단어에 붙여 이르다.
+                    # VAD 발화 경계에 맞춰 보정한다(AC-3, 무료·로컬).
+                    segment_words = refine_words(chunk_path, segment_words, settings.sample_rate, settings.vad)
+                if segment_words and start:
+                    # 구간 오프셋을 더해 파일 전체 시간축으로 옮긴다(AC-2).
+                    segment_words = shift_words(segment_words, start)
+                if segment_words:
+                    parts.append(" ".join(w["word"] for w in segment_words))
+                elif result is not None and result.text:
+                    # 단어는 없는데 텍스트가 있으면 텍스트를 버리지 않는다.
+                    parts.append(result.text)
+                words.extend(segment_words)
+            store.update(job_id, progress=int((index + 1) / len(chunks) * 95))
+
+        job = store.get(job_id)
+        if job is not None and job.language is None:
+            # 발화가 없거나 엔진이 언어를 못 준 경우 — 요청 언어가 있으면 그것을 쓴다.
+            store.update(job_id, language=pinned)
+
+        store.update(
+            job_id,
+            transcript=clean_transcript(" ".join(parts).strip(), settings),
+            words=clamp_words(words, duration),
+            progress=98,
+        )
+        # 화자 라벨까지 붙인 뒤에야 done으로 바꾼다 — 그 전에 done이면 클라이언트가
+        # 세그먼트 없는 결과를 완료로 읽는다.
+        _finish_speakers(store, settings, job_id, audio, duration, num_speakers, diarize)
+        # 편집 화면이 재생·파형을 그리려면 오디오가 남아 있어야 한다.
+        # work_dir은 곧 지워지므로 data_dir에 복사해 둔다(Issue #10).
+        _keep_for_editor(store, settings, job_id, audio)
+        # 기록 보관함에 넣는다(Issue #12) — 색인 실패가 전사 결과를 망치지는 않는다.
+        # 다만 조용히 넘기면 색인이 비어도 모르므로 사유는 로그에 남긴다.
+        try:
+            from .search import index_job
+
+            index_job(settings, store.get(job_id))
+        except Exception:  # pragma: no cover - 색인은 부가 기능
+            logging.getLogger(__name__).warning("기록 색인 실패: %s", job_id, exc_info=True)
+        store.update(job_id, progress=100, state="done")
+    except MediaError as exc:
+        store.update(job_id, state="failed", error=str(exc))
+    except Exception as exc:  # 엔진 내부 오류 등 — job을 실패로 남기고 서버는 산다
+        store.update(job_id, state="failed", error=f"{type(exc).__name__}: {exc}")
+    finally:
+        store.discard(job_id)
+        upload.unlink(missing_ok=True)
+
+
+def _keep_for_editor(store: JobStore, settings: Settings, job_id: str, audio: Path) -> None:
+    """편집 화면용 오디오를 data_dir에 남기고 경로를 작업에 적는다(Issue #10).
+
+    복사가 실패해도 전사 결과는 유효하다 — 재생만 안 되므로 사유를 남기지 않고 넘어간다.
+    """
+    from .edits import persist_audio
+
+    try:
+        kept = persist_audio(settings, job_id, audio)
+    except OSError:
+        return
+    if kept is not None:
+        store.update(job_id, audio_path=str(kept))
+
+
+def clean_transcript(text: str, settings: Settings) -> str:
+    """어휘 힌트를 쓴 경우 힌트에서 끼어든 토큰을 걷어낸다(Issue #8 AC-3).
+
+    힌트를 쓰지 않는 설정이면 그대로 둔다 — 원문을 건드리지 않는다.
+    """
+    from .hints import parse_hints, strip_leaked_hint
+
+    hints = parse_hints(settings.language_hints)
+    if not hints:
+        return text
+    return strip_leaked_hint(text, hints)
+
+
+def run_job_async(
+    store: JobStore,
+    settings: Settings,
+    engine: Engine,
+    job_id: str,
+    upload: Path,
+    language: str | None = None,
+    num_speakers: int | None = None,
+) -> None:
+    thread = threading.Thread(
+        target=run_job,
+        args=(store, settings, engine, job_id, upload, language, num_speakers),
+        daemon=True,
+    )
+    thread.start()

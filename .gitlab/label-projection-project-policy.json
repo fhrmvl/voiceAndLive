@@ -1,0 +1,12 @@
+{
+  "schema_version": "1.0.0",
+  "policy_type": "label-projection-project-policy",
+  "project_id": "voicetotext",
+  "description": "Written by evo (decision F): the project policy evo workflow init writes into a project so that the label validation:passed is allowed next to the single agent::<owner> label. The ownership rule is unchanged.",
+  "labels": [
+    {"name": "validation:passed", "prefix": "validation:", "description": "All Issue pre-write validators passed and the published Issue was read back."}
+  ],
+  "rules": [
+    {"id": "evo.issue-validation-passed", "axis": "issue_validation", "surface": "label", "label": "validation:passed", "platforms": ["gitlab"]}
+  ]
+}

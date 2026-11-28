@@ -1,0 +1,901 @@
+"""REST API: 업로드 → job 생성 → 상태·결과 조회."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Annotated
+
+from fastapi import (
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+)
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from pydantic import BaseModel, Field
+
+from .config import Settings
+from .engine import Engine, build_engine
+from .jobs import Job, JobStore, run_job_async
+from .language import UnsupportedLanguage, language_name, normalize_language, supported_languages
+from .media import MediaError, check_supported, extension_of
+from .stream import SessionStore, StreamTranscriber
+
+_CHUNK = 1024 * 1024
+
+
+class SpeakerLabelsRequest(BaseModel):
+    """화자 표시 이름 변경 본문: ``{"labels": {"화자1": "김민수"}}``.
+
+    본문을 맨 dict로 받으면 ``{"labels": ...}`` 형태를 보냈을 때 422가 나고
+    무엇이 틀렸는지 알기 어렵다. 키를 드러내 두면 오류 메시지가 정확해진다.
+    """
+
+    labels: dict[str, str] = Field(
+        ...,
+        description='화자 키 → 표시 이름. 예: {"화자1": "김민수"}',
+    )
+
+
+class TranslationRequest(BaseModel):
+    """번역 요청 본문: ``{"target": "en", "source": "ko"}`` (Issue #9).
+
+    ``source``를 비우면 전사에서 검출한 언어를 쓴다.
+    """
+
+    target: str = Field(..., description="번역할 언어 코드(ko·en·ja·zh, 또는 ko-KR·한국어)")
+    source: str | None = Field(
+        default=None,
+        description="원문 언어. 비우면 전사에서 검출한 언어를 쓴다",
+    )
+
+
+class EditRequest(BaseModel):
+    """편집 한 단계(Issue #10).
+
+    ``operation``은 ``text``·``split``·``merge``·``delete``·``undo``·``redo``다.
+    ``text``는 본문 수정, ``split``은 ``at``(초)에서 나눈다. ``merge``와 ``delete``는
+    ``index`` 세그먼트를 기준으로 한다.
+    """
+
+    operation: str = Field(
+        ...,
+        description="text·split·merge·delete·undo·redo",
+    )
+    index: int | None = Field(default=None, description="대상 세그먼트 번호(0부터)")
+    text: str | None = Field(default=None, description="바꿀 본문(operation=text)")
+    at: float | None = Field(default=None, description="나눌 시각(초, operation=split)")
+
+
+class ShareRequest(BaseModel):
+    """공유 링크 생성 본문: ``{"scope": "transcript"}`` (Issue #14).
+
+    범위를 비우면 전사문만 보이는 ``transcript``다 — 가증 좁은 쪽을 기본으로 둔다.
+    """
+
+    scope: str | None = Field(
+        default=None,
+        description="transcript(기본)·segments·full",
+    )
+
+
+def _extension(fmt: str) -> str:
+    return "notion.json" if (fmt or "").lower() in {"notion", "json"} else "md"
+
+
+def _edited_segments(settings, job) -> list[dict] | None:
+    """편집본이 있으면 그 세그먼트를 쓴다 — 고친 문장이 노트에 실린다."""
+    from .edits import edited_job
+    from .export import job_segments
+
+    return job_segments(edited_job(job, settings))
+
+
+def _deliverable(settings, store, job_id: str):
+    """노트·공유에 쓸 수 있는 작업인가. ``(job, error_response)``."""
+    job = store.get(job_id)
+    if job is None:
+        from .search import restore_job
+
+        job = restore_job(settings, job_id)
+    if job is None:
+        return None, JSONResponse(status_code=404, content={"detail": "그런 기록이 없습니다"})
+    return job, None
+
+
+def _shared_payload(settings, token: str) -> dict:
+    """공유 링크의 응답 본문. 공유 범위 밖 정보는 싣지 않는다."""
+    from .search import open_index
+    from .share import resolve, shared_view
+    from .summarize import load_summary
+
+    found = resolve(settings, token)
+    if found is None:
+        raise HTTPException(status_code=404, detail="그런 공유 링크가 없습니다")
+    record = open_index(settings).get_recording(found["recording_id"], with_segments=True)
+    if record is None:
+        raise HTTPException(status_code=404, detail="공유된 기록이 더 이상 없습니다")
+    summary = load_summary(settings, record["id"])
+    return shared_view(record, found.get("scope") or "transcript", summary=summary)
+
+
+def _sha256(text: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _fallback_segments(job) -> list[dict]:
+    """세그먼트가 비어 있으면 전사문 한 덩어리로 만든다(Issue #10).
+
+    엔진이 단어 시각을 못 준 작업도 편집할 수 있어야 한다 — 빈 화면을 주지 않는다.
+    """
+    text = str(getattr(job, "transcript", "") or "").strip()
+    if not text:
+        return []
+    return [
+        {
+            "start": 0.0,
+            "end": float(getattr(job, "duration_seconds", 0.0) or 0.0),
+            "text": text,
+        }
+    ]
+
+
+def _done_job_or_error(store, job_id: str, settings=None):
+    """완료된 작업이면 Job, 아니면 그대로 돌려줄 오류 응답.
+
+    메모리에 없으면 보관함 색인에서 되살린다 — 서버가 다시 떠도 지난 기록을
+    편집·내보내기할 수 있어야 한다(Issue #12).
+    """
+    job = store.get(job_id)
+    if job is None and settings is not None:
+        from .search import restore_job
+
+        job = restore_job(settings, job_id)
+    if job is None:
+        return JSONResponse(status_code=404, content={"detail": "그런 작업이 없습니다."})
+    if job.state == "failed":
+        return JSONResponse(
+            status_code=409, content={"id": job.id, "state": job.state, "error": job.error}
+        )
+    if job.state != "done":
+        return JSONResponse(
+            status_code=409,
+            content={"id": job.id, "state": job.state, "progress": job.progress},
+        )
+    assert isinstance(job, Job)
+    return job
+
+
+def _editor_for(app, job_id: str, segments: list[dict]):
+    """작업별 편집 이력(되돌리기)을 메모리에 유지한다(Issue #10 AC-3).
+
+    이력은 프로세스 안에만 둔다. 서버가 다시 뜨면 저장된 세그먼트에서 새로
+    시작하고, 그 전의 되돌리기는 사라진다 — 저장된 결과 자체는 남는다.
+    """
+    from .edit import Editor
+
+    editors = app.state.editors
+    editor = editors.get(job_id)
+    if editor is None:
+        editor = Editor(segments)
+        editors[job_id] = editor
+    return editor
+
+
+def _readable(job) -> str:
+    """화자 라벨을 붙인 읽기용 텍스트. 화자 구분이 없으면 전사문 그대로."""
+    from .segments import segments_as_text
+
+    if not job.segments:
+        return job.transcript
+    labeled = any(segment.get("speaker") for segment in job.segments)
+    if not labeled:
+        return job.transcript
+    return segments_as_text(job.segments, job.speaker_labels)
+
+
+def create_app(settings: Settings | None = None, engine: Engine | None = None) -> FastAPI:
+    settings = settings or Settings()
+    app = FastAPI(title="voicetotext", version="0.1.0", description="무료·로컬 음성전사 API")
+    store = JobStore(settings)
+    sessions = SessionStore()
+    app.state.sessions = sessions
+    app.state.store = store
+    # 작업별 편집 이력(Issue #10 AC-3) — 프로세스 안에서만 산다.
+    app.state.editors = {}
+
+    def get_engine() -> Engine:
+        # 엔진은 첫 전사 때 만들고 재사용한다(모델 로딩이 비싸다).
+        nonlocal engine
+        if engine is None:
+            engine = build_engine(settings)
+        return engine
+
+    @app.get("/health")
+    def health() -> dict:
+        return {"status": "ok", "engine_configured": settings.engine}
+
+    @app.get("/", response_class=HTMLResponse)
+    def index_page():
+        """업로드·편집으로 들어가는 첫 화면."""
+        from .web import page
+
+        return page("index.html")
+
+    @app.get("/capabilities")
+    def capabilities() -> dict:
+        """쓸 수 있는 엔진·장치와 모델 등급별 디스크 사용량."""
+        from .devices import detect_devices
+        from .engine import ENGINES
+        from .models import model_tiers
+
+        return {
+            "engines": [
+                {"name": name, "configured": name == settings.engine} for name in ENGINES
+            ],
+            "requested_device": settings.device,
+            "devices": [
+                {
+                    "name": d.name,
+                    "available": d.available,
+                    "reason": d.reason,
+                }
+                for d in detect_devices()
+            ],
+            "model_tiers": [t.as_dict() for t in model_tiers(settings.engine)],
+            "languages": supported_languages(),
+            "offline_processing": True,
+        }
+
+    @app.post("/jobs", status_code=202)
+    async def create_job(
+        file: Annotated[UploadFile, File(description="오디오·영상 파일")],
+        language: Annotated[str | None, Form(description="ko·en·ja·zh, 비우면 자동 검출")] = None,
+        num_speakers: Annotated[int | None, Form(description="화자 수(비우면 자동 추정)")] = None,
+    ):
+        filename = file.filename or ""
+        if num_speakers is not None and not 1 <= num_speakers <= 8:
+            raise HTTPException(status_code=422, detail="num_speakers는 1~8 사이여야 합니다.")
+        try:
+            check_supported(filename)
+        except MediaError as exc:
+            raise HTTPException(status_code=415, detail=str(exc)) from exc
+
+        try:
+            requested = normalize_language(language)
+        except UnsupportedLanguage as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        job = store.new_job(filename)
+        upload = store.job_dir(job.id) / f"upload{extension_of(filename)}"
+
+        size = 0
+        try:
+            with upload.open("wb") as sink:
+                while chunk := await file.read(_CHUNK):
+                    size += len(chunk)
+                    if size > settings.max_upload_bytes:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"파일이 너무 큽니다(상한 {settings.max_upload_bytes} 바이트)",
+                        )
+                    sink.write(chunk)
+        except HTTPException:
+            store.discard(job.id)
+            raise
+        finally:
+            await file.close()
+
+        if size == 0:
+            store.discard(job.id)
+            raise HTTPException(status_code=400, detail="빈 파일입니다.")
+
+        try:
+            active = get_engine()
+        except MediaError as exc:
+            store.discard(job.id)
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+        run_job_async(store, settings, active, job.id, upload, requested, num_speakers)
+        job.language = requested
+        job.detection_skipped = requested is not None
+        return job.as_dict()
+
+    @app.get("/jobs/{job_id}")
+    def get_job(job_id: str):
+        job = store.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="그런 작업이 없습니다.")
+        return job.as_dict(include_transcript=False)
+
+    @app.get("/jobs/{job_id}/transcript")
+    def get_transcript(job_id: str):
+        job = store.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="그런 작업이 없습니다.")
+        if job.state == "failed":
+            return JSONResponse(status_code=409, content={"id": job.id, "state": job.state, "error": job.error})
+        if job.state != "done":
+            return JSONResponse(status_code=409, content={"id": job.id, "state": job.state, "progress": job.progress})
+        # AC-1: words 배열(word·start·end)을 전사문과 함께 돌려준다.
+        return {
+            "id": job.id,
+            "state": job.state,
+            "text": _readable(job),
+            "transcript": job.transcript,
+            "words": list(job.words),
+            "segments": [dict(s) for s in job.segments],
+            "speakers": job.speaker_list(),
+            "diarization": dict(job.diarization),
+            **job.language_dict(settings.language_threshold),
+        }
+
+    @app.get("/jobs/{job_id}/speakers")
+    def get_speakers(job_id: str):
+        """화자별 라벨과 발화 수, 화자 구간(Issue #6)."""
+        job = store.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="그런 작업이 없습니다.")
+        if job.state == "failed":
+            return JSONResponse(status_code=409, content={"id": job.id, "state": job.state, "error": job.error})
+        if job.state != "done":
+            return JSONResponse(
+                status_code=409,
+                content={"id": job.id, "state": job.state, "progress": job.progress},
+            )
+        return {
+            "id": job.id,
+            "speakers": job.speaker_list(),
+            "diarization": dict(job.diarization),
+        }
+
+    @app.patch("/jobs/{job_id}/speakers")
+    def rename_speakers(job_id: str, body: SpeakerLabelsRequest):
+        """화자 라벨을 사람 이름으로 바꾼다(Issue #6 AC-3). 저장 후 조회에 유지된다.
+
+        본문은 ``{"labels": {"S1": "김민수"}}`` 꼴이다. 키를 감싸 두면 나중에
+        필드를 더해도 뜻이 흔들리지 않는다.
+        """
+        labels = body.labels
+        job = store.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="그런 작업이 없습니다.")
+        if job.state != "done":
+            raise HTTPException(status_code=409, detail="완료된 작업만 라벨을 바꿀 수 있습니다.")
+        known = {speaker["speaker"] for speaker in job.speaker_list()}
+        unknown = sorted(set(labels) - known)
+        if unknown:
+            raise HTTPException(status_code=422, detail=f"없는 화자입니다: {', '.join(unknown)}")
+        cleaned = {}
+        for key, value in labels.items():
+            name = (value or "").strip()
+            if not name or len(name) > 40:
+                raise HTTPException(status_code=422, detail="라벨은 1~40자여야 합니다.")
+            cleaned[key] = name
+        store.update(job_id, speaker_labels={**job.speaker_labels, **cleaned})
+        return {"id": job.id, "speakers": job.speaker_list(), "text": _readable(job)}
+
+    @app.get("/jobs/{job_id}/language")
+    def get_language(job_id: str):
+        """검출 언어와 신뢰도만 따로 본다(Issue #8)."""
+        job = store.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="그런 작업이 없습니다.")
+        if job.state == "failed":
+            return JSONResponse(status_code=409, content={"id": job.id, "state": job.state, "error": job.error})
+        if job.state != "done":
+            return JSONResponse(
+                status_code=409,
+                content={"id": job.id, "state": job.state, "progress": job.progress},
+            )
+        return {"id": job.id, "state": job.state, **job.language_dict(settings.language_threshold)}
+
+    @app.get("/jobs/{job_id}/words")
+    def get_words(job_id: str):
+        """단어 타임스탬프만 따로 본다(자막·편집기용)."""
+        job = store.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="그런 작업이 없습니다.")
+        if job.state == "failed":
+            return JSONResponse(status_code=409, content={"id": job.id, "state": job.state, "error": job.error})
+        if job.state != "done":
+            return JSONResponse(status_code=409, content={"id": job.id, "state": job.state, "progress": job.progress})
+        return {"id": job.id, "state": job.state, "words": list(job.words)}
+
+    @app.post("/jobs/{job_id}/translate")
+    def translate_job_route(job_id: str, body: TranslationRequest):
+        """전사 결과를 다른 언어로 번역한다(Issue #9).
+
+        본문은 ``{"target": "en"}``이고 ``source``를 주지 않으면 전사에서 검출한
+        언어를 쓴다. 세그먼트마다 ``text``(원문)와 ``translated_text``(번역문)를
+        나란히 주고, ``start``·``end``는 원문 그대로 둔다(AC-2).
+        """
+        from .translate import TranslationError, translate_job
+
+        job = store.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="그런 작업이 없습니다.")
+        if job.state == "failed":
+            return JSONResponse(status_code=409, content={"id": job.id, "state": job.state, "error": job.error})
+        if job.state != "done":
+            return JSONResponse(
+                status_code=409,
+                content={"id": job.id, "state": job.state, "progress": job.progress},
+            )
+        try:
+            result = translate_job(job, settings, body.target, body.source)
+        except UnsupportedLanguage as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except TranslationError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        store.update(job_id, translations={**job.translations, result.target: result.as_dict()})
+        return {"id": job.id, **result.as_dict()}
+
+    @app.get("/jobs/{job_id}/translation/{target}")
+    def get_translation(job_id: str, target: str):
+        """이미 만든 번역을 다시 조회한다(없으면 404)."""
+        try:
+            code = normalize_language(target)
+        except UnsupportedLanguage as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        job = store.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="그런 작업이 없습니다.")
+        if code is None or code not in job.translations:
+            raise HTTPException(status_code=404, detail="그 언어로 번역한 적이 없습니다.")
+        return {"id": job.id, **job.translations[code]}
+
+    @app.post("/jobs/{job_id}/summarize")
+    def summarize_job_route(job_id: str):
+        """전사문을 로컬 소형 모델로 요약한다(Issue #13).
+
+        요약·주제·결정사항·할 일(근거 문장 포함)·감정을 돌려주고, 보관 폴더에
+        남겨 이후 다시 조회할 수 있게 한다. 외부 API는 부르지 않는다(AC-4).
+        """
+        from .summarize import SummaryError, save_summary, summarize_job
+
+        job = _done_job_or_error(store, job_id, settings)
+        if not isinstance(job, Job):
+            return job
+        try:
+            result = summarize_job(job, settings)
+        except SummaryError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        payload = result.as_dict()
+        saved_at = save_summary(settings, job_id, payload)
+        return {"id": job.id, **payload, "saved_at": saved_at}
+
+    @app.get("/jobs/{job_id}/summary")
+    def get_summary(job_id: str):
+        """이미 만든 요약을 다시 조회한다(없으면 404)."""
+        from .summarize import load_summary
+
+        job = _done_job_or_error(store, job_id, settings)
+        if not isinstance(job, Job):
+            return job
+        found = load_summary(settings, job_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail="아직 요약하지 않았습니다")
+        return {"id": job.id, **found}
+
+    @app.get("/jobs/{job_id}/export/{fmt}")
+    def export_job(job_id: str, fmt: str):
+        """전사 결과를 SRT·WebVTT·TXT·JSON 파일로 내려받는다(Issue #11).
+
+        화자 라벨을 바꿨으면 자막에도 그 이름이 쓰인다(AC-4). 같은 작업은 같은
+        바이트를 돌려준다(AC-3) — 내려받은 파일을 그대로 비교할 수 있다.
+        """
+        from .edits import edited_job
+        from .export import filename_for, format_info, is_supported, render
+
+        job = store.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="그런 작업이 없습니다.")
+        if not is_supported(fmt):
+            # 형식 이름이 틀린 것은 작업 상태와 무관하게 415로 알린다.
+            raise HTTPException(
+                status_code=415,
+                detail=f"지원하지 않는 형식입니다: {fmt} (srt·vtt·txt·json)",
+            )
+        if job.state == "failed":
+            return JSONResponse(
+                status_code=409,
+                content={"id": job.id, "state": job.state, "error": job.error},
+            )
+        if job.state != "done":
+            return JSONResponse(
+                status_code=409,
+                content={"id": job.id, "state": job.state, "progress": job.progress},
+            )
+        # 편집한 세그먼트가 있으면 그것을 내보낸다 — 고친 문장이 자막에 반영된다.
+        body = render(fmt, edited_job(job, settings))
+        headers = {
+            "Content-Disposition": f'attachment; filename="{filename_for(job.id, fmt)}"',
+            # 같은 작업·같은 형식이면 같은 바이트임을 알린다.
+            "X-Content-SHA256": _sha256(body),
+            "Cache-Control": "no-store",
+        }
+        return Response(
+            content=body.encode("utf-8"),
+            media_type=format_info(fmt)["mime"],
+            headers=headers,
+        )
+
+    # --- 기록 보관함·검색(Issue #12) -------------------------------------
+    @app.get("/recordings")
+    def list_recordings(limit: int = 20, offset: int = 0):
+        """보관한 전사 기록 목록 — 최신순."""
+        from .search import open_index
+
+        index = open_index(settings)
+        items = index.list_recordings(limit=max(1, min(limit, 100)), offset=max(0, offset))
+        return {"items": items, "total": index.count_recordings()}
+
+    @app.get("/recordings/{recording_id}")
+    def get_recording(recording_id: str):
+        """기록 하나의 정보와 세그먼트."""
+        from .search import open_index
+
+        found = open_index(settings).get_recording(recording_id, with_segments=True)
+        if found is None:
+            raise HTTPException(status_code=404, detail="그 기록이 없습니다")
+        return found
+
+    @app.delete("/recordings/{recording_id}")
+    def delete_recording(recording_id: str):
+        """기록을 지운다 — 목록·검색·보관 파일에서 함께 사라진다(AC-4)."""
+        from .search import remove_recording
+
+        if not remove_recording(settings, recording_id):
+            raise HTTPException(status_code=404, detail="그 기록이 없습니다")
+        app.state.store.discard(recording_id)
+        app.state.editors.pop(recording_id, None)
+        return {"id": recording_id, "deleted": True}
+
+    # --- 노트 내보내기·연동(Issue #14) ----------------------------------
+    @app.get("/jobs/{job_id}/note")
+    def export_note(job_id: str, fmt: str = "md", save: bool = False):
+        """Obsidian·Notion이 읽는 Markdown·JSON을 만든다(Issue #14 AC-1).
+
+        ``save=true``면 연동 폴더에도 쓴다 — 같은 기록은 같은 파일을 덮어쓴다(AC-2).
+        """
+        from .notes import NoteError, export_to_folder, render
+
+        job, error = _deliverable(settings, store, job_id)
+        if error is not None:
+            return error
+        segments = _edited_segments(settings, job)
+        try:
+            body = render(fmt, job, segments)
+            written = export_to_folder(settings, job, segments) if save else []
+        except NoteError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        media = "application/json; charset=utf-8" if fmt.lower() in {"notion", "json"} else "text/markdown; charset=utf-8"
+        return Response(
+            content=body.encode("utf-8"),
+            media_type=media,
+            headers={
+                "Content-Disposition": f'attachment; filename="{job_id}.{_extension(fmt)}"',
+                "X-Note-Files": str(len(written)),
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.post("/jobs/{job_id}/integrations/{kind}")
+    def run_integration(job_id: str, kind: str):
+        """연동 하나를 실행한다(폴더 저장·웹훅). 실패해도 사유만 기록한다(AC-4)."""
+        from .notes import DeliveryError, deliver
+
+        job, error = _deliverable(settings, store, job_id)
+        if error is not None:
+            return error
+        if kind.lower() not in {"folder", "webhook"}:
+            raise HTTPException(status_code=404, detail=f"모르는 연동입니다: {kind}")
+        try:
+            state = deliver(settings, job, kind, _edited_segments(settings, job))
+        except DeliveryError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"id": job.id, **state}
+
+    @app.get("/jobs/{job_id}/integrations")
+    def integration_state(job_id: str):
+        """연동별 마지막 결과와 실패 사유 — 화면의 재시도 버튼이 이것을 본다."""
+        from .notes import deliveries
+
+        job, error = _deliverable(settings, store, job_id)
+        if error is not None:
+            return error
+        return {"id": job.id, "items": deliveries(settings, job.id)}
+
+    # --- 읽기 전용 공유 링크(Issue #14 AC-3) -----------------------------
+    @app.post("/recordings/{recording_id}/share")
+    def create_share_link(recording_id: str, body: ShareRequest | None = None):
+        """읽기 전용 공유 링크를 만든다. 범위는 transcript·segments·full."""
+        from .share import ShareError, create_share, list_shares
+
+        if app.state.store.get(recording_id) is None:
+            from .search import open_index
+
+            if open_index(settings).get_recording(recording_id) is None:
+                raise HTTPException(status_code=404, detail="그 기록이 없습니다")
+        try:
+            created = create_share(settings, recording_id, (body.scope if body else None))
+        except ShareError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {**created, "shares": list_shares(settings, recording_id)}
+
+    @app.get("/recordings/{recording_id}/share")
+    def recording_shares(recording_id: str):
+        """이 기록의 공유 링크 목록(토큰 원문은 만들 때만 돌려줬다)."""
+        from .share import list_shares
+
+        return {"id": recording_id, "items": list_shares(settings, recording_id)}
+
+    @app.delete("/recordings/{recording_id}/share/{token}")
+    def delete_share_link(recording_id: str, token: str):
+        """공유 링크를 회수한다 — 이후 그 링크는 404."""
+        from .share import resolve, revoke
+
+        found = resolve(settings, token)
+        if found is None or found.get("recording_id") != recording_id:
+            raise HTTPException(status_code=404, detail="그런 공유 링크가 없습니다")
+        revoke(settings, token)
+        return {"id": recording_id, "revoked": True}
+
+    @app.get("/shared/{token}", response_class=HTMLResponse)
+    def shared_page(token: str, format: str = ""):
+        """공유 링크 — 브라우저는 화면, ``?format=json``은 JSON(AC-3)."""
+        from .share import resolve
+        from .web import page
+
+        # 링크가 없으면 화면도 주지 않는다(404).
+        if resolve(settings, token) is None:
+            raise HTTPException(status_code=404, detail="그런 공유 링크가 없습니다")
+        if format.lower() == "json":
+            return JSONResponse(content=_shared_payload(settings, token))
+        return HTMLResponse(content=page("shared.html"))
+
+    @app.api_route(
+        "/shared/{token}",
+        methods=["POST", "PUT", "PATCH", "DELETE"],
+        include_in_schema=False,
+    )
+    def shared_write_refused(token: str):
+        """공유 링크로는 쓰기·수정·삭제를 할 수 없다(AC-3: 403)."""
+        raise HTTPException(status_code=403, detail="공유 링크는 읽기 전용입니다")
+
+    @app.get("/search")
+    def search_recordings(q: str = "", limit: int = 20, recording: str | None = None):
+        """전사문 전문 검색 — 그 말이 나온 세그먼트와 시각을 돌려준다."""
+        from .search import open_index
+
+        if not q.strip():
+            return {"query": q, "items": [], "total": 0}
+        hits = open_index(settings).search(
+            q, limit=max(1, min(limit, 100)), recording_id=recording
+        )
+        return {"query": q, "items": [hit.as_dict() for hit in hits], "total": len(hits)}
+
+    @app.get("/library", response_class=HTMLResponse)
+    def library_page():
+        """기록 목록·검색 화면."""
+        from .web import page
+
+        return page("library.html")
+
+    @app.get("/editor/{job_id}", response_class=HTMLResponse)
+    def editor_page(job_id: str):
+        """편집 화면(Issue #10) — 파형·전사문을 같은 시간축에 그린다."""
+        from .web import page
+
+        return page("editor.html")
+
+    @app.get("/jobs/{job_id}/edit")
+    def get_editable(job_id: str):
+        """편집 화면이 필요한 것을 한 번에 준다(Issue #10).
+
+        세그먼트(편집본이 있으면 그것), 파형 봉우리, 재생용 오디오 주소,
+        되돌리기 가능 여부를 담는다.
+        """
+        from .edits import edited_job, load_segments, saved_info
+        from .waveform import WaveformError, duration_of, peaks
+
+        job = _done_job_or_error(store, job_id, settings)
+        if not isinstance(job, Job):
+            return job
+        segments = load_segments(settings, job_id) or [dict(s) for s in job.segments]
+        if not segments:
+            segments = _fallback_segments(job)
+        audio = job.audio_path
+        values: list[float] = []
+        duration = job.duration_seconds
+        if audio:
+            try:
+                values = peaks(Path(audio))
+                duration = duration_of(Path(audio)) or duration
+            except WaveformError:
+                values = []
+        editor = _editor_for(app, job_id, segments)
+        return {
+            "id": job.id,
+            "filename": job.filename,
+            "duration_seconds": round(float(duration), 3),
+            "segments": editor.segments,
+            "waveform": values,
+            "audio_url": f"/jobs/{job.id}/audio" if audio else None,
+            "can_undo": editor.can_undo,
+            "can_redo": editor.can_redo,
+            "labels": dict(job.speaker_labels),
+            **saved_info(settings, job_id),
+        }
+
+    @app.post("/jobs/{job_id}/edit")
+    def apply_edit(job_id: str, body: EditRequest):
+        """편집 한 단계를 적용하고 저장한다(Issue #10).
+
+        성공하면 편집한 세그먼트와 저장 시각을 돌려준다. 화면은 이 시각을 보고
+        "저장됨"을 표시하므로, 서버가 저장하지 못했는데 저장됐다고 보이지 않는다.
+        """
+        from .edit import EditError, delete, edit_text, merge, split
+        from .edits import load_segments, save_segments, saved_info
+
+        job = _done_job_or_error(store, job_id, settings)
+        if not isinstance(job, Job):
+            return job
+        existing = load_segments(settings, job_id) or [dict(s) for s in job.segments]
+        if not existing:
+            existing = _fallback_segments(job)
+        editor = _editor_for(app, job_id, existing)
+        try:
+            if body.operation == "text":
+                if body.index is None or body.text is None:
+                    raise EditError("text 편집에는 index와 text가 필요합니다")
+                segments = editor.apply(edit_text, body.index, body.text)
+            elif body.operation == "split":
+                if body.index is None or body.at is None:
+                    raise EditError("split 편집에는 index와 at이 필요합니다")
+                segments = editor.apply(split, body.index, body.at)
+            elif body.operation == "merge":
+                if body.index is None:
+                    raise EditError("merge 편집에는 index가 필요합니다")
+                segments = editor.apply(merge, body.index)
+            elif body.operation == "delete":
+                if body.index is None:
+                    raise EditError("delete 편집에는 index가 필요합니다")
+                segments = editor.apply(delete, body.index)
+            elif body.operation == "undo":
+                segments = editor.undo()
+            elif body.operation == "redo":
+                segments = editor.redo()
+            else:
+                raise EditError(f"모르는 편집입니다: {body.operation}")
+        except EditError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        saved_at = save_segments(settings, job_id, segments)
+        store.update(job_id, segments_saved_at=saved_at)
+        # 고친 문장이 검색에도 바로 잡히도록 색인을 다시 쓴다(Issue #12).
+        try:
+            from .search import index_job
+
+            index_job(settings, job, segments)
+        except Exception:  # pragma: no cover - 색인은 부가 기능
+            pass
+        return {
+            "id": job_id,
+            "segments": segments,
+            "saved_at": saved_at,
+            "can_undo": editor.can_undo,
+            "can_redo": editor.can_redo,
+            "count": len(segments),
+            **saved_info(settings, job_id),
+        }
+
+    @app.get("/jobs/{job_id}/audio")
+    def job_audio(job_id: str):
+        """편집 화면 재생용 오디오(Issue #10 AC-4).
+
+        ``FileResponse``가 Range 요청을 처리하므로 브라우저가 일부만 받아
+        원하는 지점부터 바로 재생할 수 있다.
+        """
+        job = _done_job_or_error(store, job_id, settings)
+        if not isinstance(job, Job):
+            return job
+        if not job.audio_path or not Path(job.audio_path).exists():
+            raise HTTPException(status_code=404, detail="이 작업의 오디오가 남아 있지 않습니다.")
+        return FileResponse(job.audio_path, media_type="audio/wav", filename=f"{job_id}.wav")
+
+    @app.get("/sessions/{session_id}/transcript")
+    def get_session(session_id: str):
+        session = sessions.get(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail="그런 세션이 없습니다.")
+        return session.as_dict()
+
+    @app.websocket("/stream")
+    async def stream(websocket: WebSocket):
+        """마이크 오디오(16kHz 모노 PCM16)를 받아 부분·확정 전사문을 돌려준다.
+
+        클라이언트가 먼저 ``{"session_id": str|null}`` JSON을 보내 세션을 연다.
+        서버는 ``{"type": "ready", "session_id": ...}``로 답한 뒤,
+        binary 프레임을 오디오로 받고 발화가 확정될 때마다
+        ``{"type": "final", "segment": {...}, "text": ...}``을 보낸다.
+        """
+        await websocket.accept()
+        session = None
+        streamer = None
+        try:
+            hello = await websocket.receive_json()
+            try:
+                requested = normalize_language(hello.get("language"))
+            except UnsupportedLanguage as exc:
+                await websocket.send_json({"type": "error", "detail": str(exc)})
+                await websocket.close(code=1008)
+                return
+            session = sessions.get_or_create(hello.get("session_id"), requested)
+            try:
+                active = get_engine()
+            except MediaError as exc:
+                await websocket.send_json({"type": "error", "detail": str(exc)})
+                await websocket.close(code=1011)
+                return
+            streamer = StreamTranscriber(session, active, settings)
+            await websocket.send_json(
+                {
+                    "type": "ready",
+                    "session_id": session.session_id,
+                    "segments": [s.as_dict() for s in session.segments],
+                    "text": session.transcript(),
+                    "language": session.language,
+                    "detection_skipped": session.detection_skipped,
+                }
+            )
+
+            while True:
+                message = await websocket.receive()
+                if message["type"] == "websocket.disconnect":
+                    break
+                if (audio := message.get("bytes")) is not None:
+                    for segment in streamer.feed(audio):
+                        await websocket.send_json(
+                            {
+                                "type": "final",
+                                "segment": segment.as_dict(),
+                                "text": session.transcript(),
+                            }
+                        )
+                    partial = streamer.interim()
+                    if partial:
+                        await websocket.send_json(
+                            {"type": "interim", "text": partial, "session_text": session.transcript()}
+                        )
+                elif message.get("text"):
+                    payload = message["text"]
+                    if payload.strip() in {"stop", "close"}:
+                        for segment in streamer.flush():
+                            await websocket.send_json(
+                                {
+                                    "type": "final",
+                                    "segment": segment.as_dict(),
+                                    "text": session.transcript(),
+                                }
+                            )
+                        await websocket.send_json({"type": "closed", "text": session.transcript()})
+                        break
+        except WebSocketDisconnect:
+            pass
+        finally:
+            # 연결이 끊겨도 세션의 확정 전사문은 남는다(재연결 시 이어 받는다).
+            try:
+                await websocket.close()
+            except RuntimeError:
+                pass
+
+    return app
+
+
+app = create_app()
