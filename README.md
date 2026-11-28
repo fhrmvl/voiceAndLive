@@ -1,7 +1,7 @@
 # voicetotext
 
-무료·로컬 음성전사 서비스. 유료 API 키 없이 faster-whisper(기본) 또는 whisper.cpp(대체)로
-돌며, 오디오·영상 파일을 올리면 전사 작업이 만들어지고 진행률과 함께 텍스트를 받는다.
+무료·로컬 음성전사 서비스. 유료 API 키 없이 faster-whisper(기본)·openai-whisper·whisper.cpp 중
+하나로 돌며, 오디오·영상 파일을 올리면 전사 작업이 만들어지고 진행률과 함께 텍스트를 받는다.
 
 ## 요구 사항
 
@@ -31,6 +31,7 @@ curl http://127.0.0.1:8000/jobs/<id>/transcript
 | 메서드 | 경로 | 설명 |
 |---|---|---|
 | `GET` | `/health` | 상태 확인 |
+| `GET` | `/capabilities` | 엔진·장치·모델 등급별 디스크 사용량 |
 | `POST` | `/jobs` | 파일 업로드 → 작업 생성 (`202`) |
 | `GET` | `/jobs/{id}` | 상태·진행률 조회 |
 | `GET` | `/jobs/{id}/transcript` | 완료된 전사문 (`409`면 아직 진행 중/실패) |
@@ -73,8 +74,9 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 
 | 변수 | 기본값 | 설명 |
 |---|---|---|
-| `VT_ENGINE` | `faster-whisper` | `faster-whisper` 또는 `whisper.cpp` |
-| `VT_MODEL_SIZE` | `tiny` | faster-whisper 모델 크기 |
+| `VT_ENGINE` | `faster-whisper` | `faster-whisper`·`openai-whisper`·`whisper.cpp` |
+| `VT_DEVICE` | `auto` | `auto`·`cpu`·`cuda`·`metal`·`vulkan` |
+| `VT_MODEL_SIZE` | `tiny` | 모델 등급(`tiny`·`base`·`small`·`medium`·`large-v3`) |
 | `VT_WHISPER_CPP_BIN` | `whisper-cli` | whisper.cpp 실행 파일 |
 | `VT_WHISPER_CPP_MODEL` | (없음) | whisper.cpp 모델 경로 |
 | `VT_CHUNK_SECONDS` | `300` | 구간 분할 길이(초) |
@@ -91,10 +93,10 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 .venv/bin/python -m pytest -q          # 단위·API 테스트 (가짜 엔진, 오디오 합성)
 ```
 
-실제 엔진 검증은 `docs/verification-issue-4.md`(파일 전사), `docs/verification-issue-5.md`(실시간)에
-결과를 남겼다. 두 문서는 합성 음성으로 부분·확정 지연과 VAD 분할을 실제 엔진에서 측정한 기록이다.
+실제 엔진 검증은 `docs/verification-issue-4.md`(파일 전사), `docs/verification-issue-5.md`(실시간),
+`docs/verification-issue-15.md`(엔진 3종·장치 감지·오프라인)에 결과를 남겼다.
 
 ## 범위
 
-이 단계는 파일 전사(#4)와 실시간 마이크(#5)를 다룬다. 화자 분리(#6), 단어 타임스탬프(#7),
-내보내기(#11)는 후속 이슈다.
+이 단계는 파일 전사(#4), 실시간 마이크(#5), 엔진·장치 선택(#15)을 다룬다.
+화자 분리(#6), 단어 타임스탬프(#7), 내보내기(#11)는 후속 이슈다.
