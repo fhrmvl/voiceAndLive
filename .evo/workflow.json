@@ -1,0 +1,177 @@
+{
+  "format": "evo-workflow-project/1",
+  "pack": {
+    "name": "t3",
+    "version": "1.0.2+evo.12",
+    "pack_digest": "sha256:ea040d1dcd9ad6202875da034006d0f529d24893a66333739c222f44718f6c1d",
+    "corrections_digest": "sha256:ddeb268da04f893b5afcc0f8d987fbb648d1868a9d44acc9757b6b460f558178",
+    "distribution_digest": "sha256:87e45ea62018f91726df23d53135017666b889aed62574005361f88c03f1f811",
+    "source_revision": "8acf98593d7b71932f659c9019c73a45cf5b85c9"
+  },
+  "gitlab": {
+    "project": "root/voicetotext"
+  },
+  "files": {
+    ".gitlab/issue-label-projection.yaml": {
+      "digest": "sha256:51874bf6557acd5a08fd1eb2731e6debed32a513afae5d314940fded60525754"
+    },
+    ".gitlab/issue_templates/bug.md": {
+      "digest": "sha256:382ff3b33b2a51180b67bb9dfe4f15461a91e634ec3ed0c8b341289d8c05eaca"
+    },
+    ".gitlab/issue_templates/change.md": {
+      "digest": "sha256:7c2cf95e9eca7297fd0ebbda19b4fba58eb0e16775936ba04d452db55b76f160"
+    },
+    ".gitlab/issue_templates/docs.md": {
+      "digest": "sha256:294ddfae1290ec54be73bbce358c1aaae1236559df9830e828c6c83ac7b58946"
+    },
+    ".gitlab/issue_templates/feature.md": {
+      "digest": "sha256:a1f80b4c7984a1a2f01bf0dab22a52c98b2c5058799f7d4a1977397a5a69f57e"
+    },
+    ".gitlab/issue_templates/governance.md": {
+      "digest": "sha256:5a457c06c827aeb90acb84cb633c68689d27976422736fa48ddbdd703aa12e99"
+    },
+    ".gitlab/issue_templates/ops.md": {
+      "digest": "sha256:b427f7101a74831b3f91f22ec0188e3291a5b0fe196ea0b43eee3f7ca7a65901"
+    },
+    ".gitlab/issue_templates/project-initialization.md": {
+      "digest": "sha256:62529cd59de35650d8ad660aafeaea60b80038f475288e2a689eb7cde35d540a"
+    },
+    ".gitlab/issue_templates/quality.md": {
+      "digest": "sha256:d7f279b566d371ced136dee4a21cedef69c0fd312702f6d1aa4f1d08765039e0"
+    },
+    ".gitlab/issue_templates/refactor.md": {
+      "digest": "sha256:40df78f0dbd741abe8836e8212254fd869dac94418ec1c978b954be973d123c9"
+    },
+    ".gitlab/issue_templates/research.md": {
+      "digest": "sha256:6c7c28fbb9e76b3aced329efd3fa9243a454fd828911df82a7783fa44a634208"
+    },
+    ".gitlab/issue_templates/security.md": {
+      "digest": "sha256:329a69dcabf7d39d67126555ad610f72e0eb242bfef9cffb01cf9637cdcd3613"
+    },
+    ".gitlab/label-projection-project-policy.json": {
+      "digest": "sha256:7bfde89f9e15b68fefd89ca508faa499a4cfc64d4e15fb1a21b03e02119de262"
+    },
+    ".gitlab/merge_request_templates/default.md": {
+      "digest": "sha256:568b5dbfb465510b202fed5602e4becb70bd85418b94e67ca944b6558ab76f12"
+    },
+    ".gitlab/merge_request_templates/high-risk-change.md": {
+      "digest": "sha256:27c2e81a41ed5d15ff256d87713fe9d4b15df0c5d6020a52219cbb115caf0027"
+    },
+    "AGENTS.md": {
+      "digest": "sha256:41d43242f2af14059805bdea3c5a20b1f8b9091560cd90fd93b383281deacaf7",
+      "region": true
+    },
+    "BOOTSTRAP.md": {
+      "digest": "sha256:84634bb66071735d05602285f8e8c811c047b44e0c651c91a8ee34dc0b98ec7d"
+    },
+    "PROJECT-INITIALIZATION.md": {
+      "digest": "sha256:e884f69fd3bb44bb7441052a68c3bc7ba2d17d6473a256dc411c4e36dce164b0"
+    },
+    "development/README.md": {
+      "digest": "sha256:7ea84ce4a36e626232b5400926f274b07efa89431f633daec95268830c5a3ba5"
+    },
+    "development/architecture/architecture-decision.template.md": {
+      "digest": "sha256:e66a537cdbeba722d953b05dc252af3d986fa54b6a287c3f928545a205214336"
+    },
+    "development/architecture/foundation/foundation-document.template.md": {
+      "digest": "sha256:ce074423e4a4c9c37ac7cabaa921822a6019848c9614559a8a5cc9ce57157085"
+    },
+    "development/architecture/invariants/architecture-invariants.template.yaml": {
+      "digest": "sha256:f894246e79012f31376e08664d7e7142f9ad6ea9e7ef9eeec812917a656e9ea0"
+    },
+    "development/architecture/traceability/architecture-traceability.template.yaml": {
+      "digest": "sha256:8b17c00d851df24a30dd0c74e73b06255e7aa8843f75fd3c8b7abe66cb8aba4d"
+    },
+    "development/architecture/views/architecture-view.template.md": {
+      "digest": "sha256:076d6d5b13261087c0fef3d1fa70d517fce85b9377b54adb4bb120f0e6681df4"
+    },
+    "development/design/design-specification.template.md": {
+      "digest": "sha256:f92e2d404bbffb402f952e3429230d85061dae6ac96f2a6c962327ee91b92e6e"
+    },
+    "development/guidelines/project.md": {
+      "digest": "sha256:f9467d652b6ed542b379235699c3d47168a95c5a6a95d7992d9160b4f5aab414"
+    },
+    "development/guides/architecture-authoring.md": {
+      "digest": "sha256:27045f90d69b8b103101634d2b5ec01a538fd03276b6de5733fa54148fd19a3c"
+    },
+    "development/guides/design-authoring.md": {
+      "digest": "sha256:38ccfaffb9d388f5ae9088d0873478edf8430f9b1f5910c6b59acffb4ef35799"
+    },
+    "development/guides/research-reporting.md": {
+      "digest": "sha256:394c8fab2dcf7c52fbd509573e7711e4cf7ed3d0b1e485c6dc3998227bf9e2ac"
+    },
+    "development/profiles/project.yaml": {
+      "digest": "sha256:b3fbba8f4fcdc6916abe64ff03c86eb113947a9ccdcf8470b69c45ab7a282700"
+    },
+    "development/registry/development.yaml": {
+      "digest": "sha256:3f574ebc87a3847260929155c0f01b87782fb3874c705c7a3db6fa7176f4e24c"
+    },
+    "development/registry/work-product-catalog.json": {
+      "digest": "sha256:ca766cc57500394c0f57a1a4d593e8e36cffdc35683abe29431932d92fcba7dc"
+    },
+    "development/research/research-report.template.md": {
+      "digest": "sha256:5e471870aa086b45979a89422255d661822077e1a460a04372052e178839e40d"
+    }
+  },
+  "agents": {
+    "VOTX": {
+      "gitlab_user": "root",
+      "added": "2026-11-28T03:59:10Z"
+    }
+  },
+  "initialization": {
+    "record": {
+      "record_type": "target-project-initialization",
+      "version": "1.0.0",
+      "mode": "copy-into-existing-target",
+      "target": {
+        "repository_identity": "root/voicetotext",
+        "initial_revision": "d351b4215662e198126cf89be2ce279d9ac8ec60"
+      },
+      "template": {
+        "template_id": "workflow-template-t3-gitlab-1.0.2",
+        "revision": "8acf98593d7b71932f659c9019c73a45cf5b85c9",
+        "qualification_state": "passed"
+      },
+      "selection": {
+        "platform": "gitlab",
+        "execution_variant": "T3",
+        "consumers": [
+          "agent-workflow",
+          "agents",
+          "common",
+          "gitlab",
+          "runtime"
+        ],
+        "runtime": true,
+        "development": true,
+        "tools": false
+      },
+      "authorization": "human confirmation (--yes of a command the human gave) by GitLab user root at 2026-11-28T03:59:09Z",
+      "rollback_revision": "d351b4215662e198126cf89be2ce279d9ac8ec60",
+      "copy": {
+        "performed": true,
+        "strategy": "copy-template-tree",
+        "template_git_metadata_copied": false,
+        "destructive_delete": false,
+        "unexpected_overwrite": false
+      },
+      "bootstrap": {
+        "execution": "complete",
+        "project_binding_present": true,
+        "resolved_lock_present": true
+      },
+      "operational_qualification": "not-run",
+      "release": "not-run",
+      "deployment": "not-run",
+      "state": "bootstrap-complete"
+    },
+    "issue": 1,
+    "approved_by": "root",
+    "approved_at": "2026-11-28T03:59:09Z",
+    "approval": "--yes",
+    "project_id": "voicetotext",
+    "project_id_from": "--project-id",
+    "from": "init"
+  }
+}

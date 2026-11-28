@@ -1,0 +1,24 @@
+# evo workflow setup ci가 만든 파일이다 (Issue #506).
+# Merge Request의 Issue 계약을 evo의 검증기로 확인한다. 내용을 손으로 고치면
+# evo workflow setup ci가 차이를 알리고 그대로 둔다(덮어쓰지 않는다).
+workflow:issue-validation:
+  stage: test
+  image: debian:bookworm-slim
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  variables:
+    # evo의 GitLab 호출(glab)은 CI가 주는 작업 토큰으로 스스로 로그인한다
+    # (Issue #513). 이 토큰은 이 프로젝트의 MR·Issue를 읽을 수 있고, 다른
+    # 프로젝트에 두는 일은 없다. 더 넓은 권한이 필요하면 프로젝트가
+    # GLAB_TOKEN을 CI 변수로 둔다.
+    GLAB_ENABLE_CI_AUTOLOGIN: "true"
+    # evo 1.0.0(workflow 포함)이 정식판이 되기 전까지는 개발판을 설치한다.
+    # 릴리스 뒤 프로젝트 CI 변수에 EVO_INSTALL_CHANNEL=release를 두면 된다.
+    EVO_INSTALL_CHANNEL: dev
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null
+    - test -n "$EVO_INSTALL_BASE_URL" || { echo "EVO_INSTALL_BASE_URL을 프로젝트 CI 변수에 넣는다(evo 설치 기반 주소)"; exit 1; }
+    - curl -fsSL "$EVO_INSTALL_BASE_URL/install/install.sh" | sh -s --
+    - export PATH="$HOME/.local/bin:$PATH"
+  script:
+    - evo workflow validate issue --ci

@@ -1,0 +1,20 @@
+schema_version: 1.0.0
+surface: development
+ownership: target-after-template-materialization
+profile_binding: ../profiles/project.yaml
+guideline_binding: ../guidelines/project.md
+work_product_catalog_binding: registry/work-product-catalog.json
+artifact_roots:
+  research: ../research
+  architecture: ../architecture
+  architecture_decisions: ../architecture/decisions
+  architecture_foundation: ../architecture/foundation
+  architecture_invariants: ../architecture/invariants
+  architecture_traceability: ../architecture/traceability
+  architecture_views: ../architecture/views
+  design: ../design
+  guides: ../guides
+rules:
+  - product_seed_is_not_target_authority
+  - project_specific_artifacts_are_target_owned
+  - central_product_authority_must_not_be_silently_overridden
