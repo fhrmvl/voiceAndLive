@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -12,6 +13,7 @@ from typing import Protocol
 
 from .config import Settings
 from .devices import resolve_device
+from .language import ChunkResult
 from .media import MediaError
 from .words import Word
 
@@ -34,13 +36,30 @@ class Engine(Protocol):
         """단어별 시각까지 돌려준다(없으면 빈 목록)."""
         ...
 
+    def transcribe_chunk(
+        self, wav_path: Path, language: str | None = None, hint: str | None = None
+    ) -> ChunkResult:
+        """텍스트·단어 시각·언어를 한 번에 돌려준다(Issue #8).
+
+        ``hint``는 이 호출에만 쓰는 어휘 힌트다. ``None``이면 생성자에 준 기본
+        힌트를 쓴다(``hint=""``은 힌트 없이 전사).
+        """
+        ...
+
 
 class FasterWhisperEngine:
     name = "faster-whisper"
 
-    def __init__(self, model_size: str = "tiny", device: str = "auto", download_root: str = "") -> None:
+    def __init__(
+        self,
+        model_size: str = "tiny",
+        device: str = "auto",
+        download_root: str = "",
+        hint: str | None = None,
+    ) -> None:
         self._model_size = model_size
         self._download_root = download_root
+        self.hint = hint
         self.requested_device = device
         self.device, self.device_reason = resolve_device(device, self.name)
         self._model = None
@@ -81,33 +100,68 @@ class FasterWhisperEngine:
         return self._model
 
     def transcribe(self, wav_path: Path) -> str:
-        model = self._load()
-        segments, _info = model.transcribe(str(wav_path), vad_filter=False, beam_size=1)
-        return " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
+        return self.transcribe_chunk(wav_path).text
 
     def transcribe_words(self, wav_path: Path) -> list[Word]:
-        """faster-whisper의 word_timestamps로 단어별 시각을 받는다."""
+        return self.transcribe_chunk(wav_path).words
+
+    def transcribe_chunk(
+        self, wav_path: Path, language: str | None = None, hint: str | None = None
+    ) -> ChunkResult:
+        """단어 시각과 언어를 한 번의 호출로 받는다(Issue #7·#8).
+
+        ``language=None``이면 faster-whisper가 언어를 스스로 검출하고, 지정하면
+        검출을 건너뛰고 그 언어로 전사한다(AC-2). ``hint``는 코드 스위칭 표기를
+        살리는 어휘 힌트다(AC-3) — ``""``이면 힌트 없이 전사한다.
+        """
         model = self._load()
-        segments, _info = model.transcribe(
-            str(wav_path), vad_filter=False, beam_size=1, word_timestamps=True
-        )
+        options = {
+            "language": language,
+            "vad_filter": False,
+            "beam_size": 1,
+            "word_timestamps": True,
+        }
+        effective = self.hint if hint is None else hint
+        if effective:
+            # 코드 스위칭 표기 유지(Issue #8 AC-3) — 무료·로컬 어휘 힌트.
+            options["hotwords"] = effective
+        segments, info = model.transcribe(str(wav_path), **options)
         words: list[Word] = []
+        texts: list[str] = []
         for seg in segments:
+            chunk = seg.text.strip()
+            if chunk:
+                texts.append(chunk)
             for w in getattr(seg, "words", None) or []:
                 text = str(w.word).strip()
                 if text:
                     words.append(
                         Word(text, float(w.start), float(w.end), getattr(w, "probability", None))
                     )
-        return words
+        detected_code = getattr(info, "language", None)
+        probability = getattr(info, "language_probability", None)
+        return ChunkResult(
+            text=" ".join(texts).strip(),
+            words=words,
+            language=language or detected_code,
+            language_probability=None if language else probability,
+            detected=language is None,
+        )
 
 
 class OpenAIWhisperEngine:
     name = "openai-whisper"
 
-    def __init__(self, model_size: str = "tiny", device: str = "auto", download_root: str = "") -> None:
+    def __init__(
+        self,
+        model_size: str = "tiny",
+        device: str = "auto",
+        download_root: str = "",
+        hint: str | None = None,
+    ) -> None:
         self._model_size = model_size
         self._download_root = download_root or None
+        self.hint = hint
         self.requested_device = device
         self.device, self.device_reason = resolve_device(device, self.name)
         self._model = None
@@ -139,19 +193,30 @@ class OpenAIWhisperEngine:
         return self._model
 
     def transcribe(self, wav_path: Path) -> str:
-        model = self._load()
-        result = model.transcribe(str(wav_path), fp16=self.device != "cpu", verbose=False)
-        return str(result.get("text", "")).strip()
+        return self.transcribe_chunk(wav_path).text
 
     def transcribe_words(self, wav_path: Path) -> list[Word]:
-        """openai-whisper의 word_timestamps 옵션을 쓴다."""
+        return self.transcribe_chunk(wav_path).words
+
+    def transcribe_chunk(
+        self, wav_path: Path, language: str | None = None, hint: str | None = None
+    ) -> ChunkResult:
+        """openai-whisper의 word_timestamps·language 옵션을 쓴다.
+
+        이 엔진은 검출 신뢰도를 주지 않으므로 ``language_probability``는 ``None``이다.
+        """
         model = self._load()
-        result = model.transcribe(
-            str(wav_path),
-            fp16=self.device != "cpu",
-            verbose=False,
-            word_timestamps=True,
-        )
+        options = {
+            "fp16": self.device != "cpu",
+            "verbose": False,
+            "word_timestamps": True,
+        }
+        if language:
+            options["language"] = language
+        effective = self.hint if hint is None else hint
+        if effective:
+            options["initial_prompt"] = effective
+        result = model.transcribe(str(wav_path), **options)
         words: list[Word] = []
         for seg in result.get("segments", []):
             for w in seg.get("words", []) or []:
@@ -160,7 +225,14 @@ class OpenAIWhisperEngine:
                     words.append(
                         Word(text, float(w["start"]), float(w["end"]), w.get("probability"))
                     )
-        return words
+        detected_code = result.get("language")
+        return ChunkResult(
+            text=str(result.get("text", "")).strip(),
+            words=words,
+            language=language or detected_code,
+            language_probability=None,
+            detected=language is None,
+        )
 
 
 class WhisperCppEngine:
@@ -180,27 +252,64 @@ class WhisperCppEngine:
         )
 
     def transcribe(self, wav_path: Path) -> str:
+        return self.transcribe_chunk(wav_path).text
+
+    def transcribe_chunk(
+        self, wav_path: Path, language: str | None = None, hint: str | None = None
+    ) -> ChunkResult:
+        """whisper.cpp CLI를 돌려 텍스트와 검출 언어를 받는다.
+
+        ``-l``을 주지 않으면 whisper.cpp가 언어를 스스로 검출하고 그 결과를
+        stderr에 ``auto-detected language: ko`` 꼴로 남긴다(AC-1).
+        """
         if not self.available():
             raise MediaError("whisper.cpp 실행 파일이나 모델 파일이 없습니다.")
         with tempfile.TemporaryDirectory() as tmp:
             out_prefix = Path(tmp) / "out"
-            proc = subprocess.run(
-                [
-                    self._binary,
-                    "-m", self._model_path,
-                    "-f", str(wav_path),
-                    "-nt",              # 타임스탬프 없이
-                    "-otxt",
-                    "-of", str(out_prefix),
-                ],
-                capture_output=True, text=True,
-            )
+            command = [
+                self._binary,
+                "-m", self._model_path,
+                "-f", str(wav_path),
+                "-nt",              # 타임스탬프 없이
+                "-otxt",
+                "-of", str(out_prefix),
+            ]
+            if language:
+                command.extend(["-l", language])
+            proc = subprocess.run(command, capture_output=True, text=True)
             if proc.returncode != 0:
                 raise MediaError(f"whisper.cpp 실패: {proc.stderr.strip()[:200]}")
+            text = ""
             txt = out_prefix.with_suffix(".txt")
             if txt.exists():
-                return txt.read_text(encoding="utf-8", errors="replace").strip()
-        return proc.stdout.strip()
+                text = txt.read_text(encoding="utf-8", errors="replace").strip()
+            else:
+                text = proc.stdout.strip()
+        detected = language or _parse_cpp_language(proc.stderr)
+        return ChunkResult(
+            text=text,
+            words=[],           # 이 엔진은 단어 시각을 주지 않는다
+            language=detected,
+            language_probability=None,
+            detected=language is None,
+            words_supported=False,
+        )
+
+
+_CPP_LANGUAGE = re.compile(r"auto-detected language:\s*([a-z]{2,3})", re.IGNORECASE)
+
+
+def _parse_cpp_language(stderr: str) -> str | None:
+    """whisper.cpp stderr에서 검출 언어를 꺼낸다. 없으면 ``None``."""
+    match = _CPP_LANGUAGE.search(stderr or "")
+    return match.group(1).lower() if match else None
+
+
+def _hint(settings: Settings) -> str | None:
+    """설정에서 어휘 힌트 문자열을 만든다(Issue #8 AC-3)."""
+    from .hints import build_hint, parse_hints
+
+    return build_hint(parse_hints(settings.language_hints))
 
 
 def build_engine(settings: Settings, factories: dict | None = None) -> Engine:
@@ -210,10 +319,10 @@ def build_engine(settings: Settings, factories: dict | None = None) -> Engine:
     """
     factories = factories or {
         "faster-whisper": lambda: FasterWhisperEngine(
-            settings.model_size, settings.device, settings.download_root
+            settings.model_size, settings.device, settings.download_root, _hint(settings)
         ),
         "openai-whisper": lambda: OpenAIWhisperEngine(
-            settings.model_size, settings.device, settings.download_root
+            settings.model_size, settings.device, settings.download_root, _hint(settings)
         ),
         "whisper.cpp": lambda: WhisperCppEngine(
             settings.whisper_cpp_bin, settings.whisper_cpp_model, settings.device

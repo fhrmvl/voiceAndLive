@@ -93,16 +93,34 @@ def from_dicts(items: list[dict]) -> list[Word]:
     ]
 
 
-def transcribe_words(engine, wav_path) -> list[dict] | None:
-    """엔진이 단어 시각을 주면 그것을 돌려주고, 지원하지 않으면 ``None``.
+def transcribe_words(engine, wav_path, language: str | None = None, hint: str | None = None):
+    """엔진이 단어 시각을 주면 ``(words, 결과)`` 를, 아니면 ``(None, 결과)`` 를 준다.
 
     ``None``과 "단어가 하나도 없음"을 구분해야 호출 쪽이 텍스트만 받는 경로로
-    내려갈 수 있다.
+    내려갈 수 있다. 언어 정보는 같은 호출에서 받아 엔진을 두 번 돌리지 않는다.
     """
-    method = getattr(engine, "transcribe_words", None)
+    method = getattr(engine, "transcribe_chunk", None)
     if method is None:
-        return None
-    return [w.as_dict() if isinstance(w, Word) else dict(w) for w in method(wav_path)]
+        return _legacy_transcribe(engine, wav_path)
+    try:
+        result = method(wav_path, language, hint)
+    except TypeError:
+        # hint를 모르는 엔진(시험용 가짜 엔진 등) — 두 인자로 다시 부른다.
+        result = method(wav_path, language)
+    words = [w.as_dict() if isinstance(w, Word) else dict(w) for w in (result.words or [])]
+    return (words if result.words_supported else None), result
+
+
+def _legacy_transcribe(engine, wav_path):
+    """``transcribe_chunk``가 없는 엔진(시험용 가짜 엔진 등)을 위한 경로."""
+    from .language import ChunkResult
+
+    words_method = getattr(engine, "transcribe_words", None)
+    if words_method is not None:
+        words = [w.as_dict() if isinstance(w, Word) else dict(w) for w in words_method(wav_path)]
+        text = " ".join(w["word"] for w in words)
+        return words, ChunkResult(text=text, words=words)
+    return None, ChunkResult(text=engine.transcribe(wav_path), words_supported=False)
 
 
 def refine_words(wav_path, items: list[dict], sample_rate: int = 16_000, prefer: str = "silero") -> list[dict]:

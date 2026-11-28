@@ -37,3 +37,10 @@ class Settings:
     sample_rate: int = 16_000
     vad: str = os.environ.get("VT_VAD", "silero")
     stream_silence_ms: int = _int("VT_STREAM_SILENCE_MS", 1000)
+    # 언어 자동 검출 신뢰도 임계값 — 이보다 낮으면 로그로 알린다(Issue #8).
+    language_threshold: float = float(os.environ.get("VT_LANGUAGE_THRESHOLD", "0.5"))
+    # 코드 스위칭 표기 유지를 위한 어휘 힌트(Issue #8 AC-3).
+    # 기본은 내장 목록, ``off`` 면 힌트를 쓰지 않고, 직접 목록을 줄 수도 있다.
+    language_hints: str = os.environ.get("VT_LANGUAGE_HINTS", "")
+    # 어휘 힌트 정책: auto(기본, 라틴 표기가 없을 때만 재시도) · always · off
+    hint_policy: str = os.environ.get("VT_HINT_POLICY", "auto")
