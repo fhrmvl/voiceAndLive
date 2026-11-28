@@ -115,7 +115,20 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
             return JSONResponse(status_code=409, content={"id": job.id, "state": job.state, "error": job.error})
         if job.state != "done":
             return JSONResponse(status_code=409, content={"id": job.id, "state": job.state, "progress": job.progress})
-        return {"id": job.id, "state": job.state, "text": job.transcript}
+        # AC-1: words 배열(word·start·end)을 전사문과 함께 돌려준다.
+        return {"id": job.id, "state": job.state, "text": job.transcript, "words": list(job.words)}
+
+    @app.get("/jobs/{job_id}/words")
+    def get_words(job_id: str):
+        """단어 타임스탬프만 따로 본다(자막·편집기용)."""
+        job = store.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="그런 작업이 없습니다.")
+        if job.state == "failed":
+            return JSONResponse(status_code=409, content={"id": job.id, "state": job.state, "error": job.error})
+        if job.state != "done":
+            return JSONResponse(status_code=409, content={"id": job.id, "state": job.state, "progress": job.progress})
+        return {"id": job.id, "state": job.state, "words": list(job.words)}
 
     @app.get("/sessions/{session_id}/transcript")
     def get_session(session_id: str):

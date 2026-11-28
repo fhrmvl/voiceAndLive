@@ -116,3 +116,45 @@ def test_video_track_is_extracted(client, tmp_path):
     response = upload(client, video)
     assert response.status_code == 202, response.text
     assert wait_done(client, response.json()["id"])["state"] == "done"
+
+
+def test_words_in_transcript_response(tmp_path, word_engine):
+    """AC-1: 전사 응답 JSON에 word·start·end를 가진 words 배열이 있다."""
+    from conftest import make_tone
+
+    app = create_app(make_settings(tmp_path), engine=word_engine)
+    with TestClient(app) as c:
+        wav = make_tone(tmp_path / "words.wav", seconds=1.0)
+        job_id = upload(c, wav).json()["id"]
+        assert wait_done(c, job_id)["state"] == "done"
+
+        body = c.get(f"/jobs/{job_id}/transcript").json()
+        assert body["words"], body
+        assert all({"word", "start", "end"} <= set(w) for w in body["words"])
+
+        words_only = c.get(f"/jobs/{job_id}/words").json()
+        assert words_only["words"] == body["words"]
+
+
+def test_words_timeline_is_ordered_across_chunks(tmp_path, word_engine):
+    """AC-2: 1초 구간으로 나눠도 단어 시각이 파일 전체에서 시간순·비중복이다."""
+    from conftest import make_tone
+    from voicetotext.words import violations
+
+    settings = make_settings(tmp_path, chunk_seconds=1)
+    app = create_app(settings, engine=word_engine)
+    with TestClient(app) as c:
+        wav = make_tone(tmp_path / "long-words.wav", seconds=3.0)
+        job_id = upload(c, wav).json()["id"]
+        final = wait_done(c, job_id)
+        assert final["state"] == "done"
+
+        body = c.get(f"/jobs/{job_id}/words").json()
+        words = body["words"]
+        assert len(words) >= 4, words  # 구간 3개 × 단어 2개
+        assert violations(words)["out_of_order"] == 0, words
+        assert words[-1]["end"] <= final["duration_seconds"] + 0.001
+
+
+def test_words_unknown_job_is_404(client):
+    assert client.get("/jobs/nope/words").status_code == 404

@@ -15,6 +15,7 @@ from pathlib import Path
 from .config import Settings
 from .engine import Engine
 from .media import MediaError, cut_chunk, extract_audio, plan_chunks, probe_duration
+from .words import clamp_words, refine_words, shift_words, transcribe_words
 
 
 @dataclass
@@ -24,6 +25,7 @@ class Job:
     state: str = "queued"
     progress: int = 0
     transcript: str = ""
+    words: list[dict] = field(default_factory=list)
     error: str = ""
     duration_seconds: float = 0.0
     created_at: float = field(default_factory=time.time)
@@ -41,6 +43,7 @@ class Job:
             data["error"] = self.error
         if include_transcript:
             data["transcript"] = self.transcript
+            data["words"] = list(self.words)
         return data
 
 
@@ -92,18 +95,39 @@ def run_job(store: JobStore, settings: Settings, engine: Engine, job_id: str, up
         chunks = plan_chunks(duration, settings.chunk_seconds)
 
         parts: list[str] = []
+        words: list[dict] = []
         for index, (start, length) in enumerate(chunks):
             chunk_path = workdir / f"chunk-{index:04d}.wav"
             if len(chunks) == 1:
                 chunk_path = audio
             else:
                 cut_chunk(audio, chunk_path, start, length, settings.sample_rate)
-            text = engine.transcribe(chunk_path)
-            if text:
-                parts.append(text)
+            segment_words = transcribe_words(engine, chunk_path)
+            if segment_words is None:
+                # 단어 시각을 못 주는 엔진: 텍스트만 받고 words는 비워 둔다.
+                text = engine.transcribe(chunk_path)
+                if text:
+                    parts.append(text)
+            else:
+                if segment_words:
+                    # Whisper 단어 시각은 침묵을 다음 단어에 붙여 이르다.
+                    # VAD 발화 경계에 맞춰 보정한다(AC-3, 무료·로컬).
+                    segment_words = refine_words(chunk_path, segment_words, settings.sample_rate, settings.vad)
+                if segment_words and start:
+                    # 구간 오프셋을 더해 파일 전체 시간축으로 옮긴다(AC-2).
+                    segment_words = shift_words(segment_words, start)
+                if segment_words:
+                    parts.append(" ".join(w["word"] for w in segment_words))
+                words.extend(segment_words)
             store.update(job_id, progress=int((index + 1) / len(chunks) * 95))
 
-        store.update(job_id, transcript=" ".join(parts).strip(), progress=100, state="done")
+        store.update(
+            job_id,
+            transcript=" ".join(parts).strip(),
+            words=clamp_words(words, duration),
+            progress=100,
+            state="done",
+        )
     except MediaError as exc:
         store.update(job_id, state="failed", error=str(exc))
     except Exception as exc:  # 엔진 내부 오류 등 — job을 실패로 남기고 서버는 산다
