@@ -22,6 +22,10 @@ vad = ["silero-vad>=5.1", "torch>=2.2"]
 # 화자 구분(Issue #6) — 기본 경로는 토큰 없이 돈다(ECAPA 임베딩).
 diarize = ["speechbrain>=1.0.3"]
 diarize-pyannote = ["pyannote.audio>=3.3"]
+# 번역(Issue #9) — NLLB-200 로컬 모델(무료·오픈소스, 키 불필요).
+translate = ["transformers>=4.44", "torch>=2.2"]
+# LibreTranslate 자체 호스팅에 붙을 때(HTTP 클라이언트만 필요).
+translate-http = ["httpx>=0.27"]
 dev = ["pytest>=8", "httpx>=0.27"]
 
 [tool.setuptools.packages.find]

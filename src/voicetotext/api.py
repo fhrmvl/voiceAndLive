@@ -39,6 +39,19 @@ class SpeakerLabelsRequest(BaseModel):
     )
 
 
+class TranslationRequest(BaseModel):
+    """번역 요청 본문: ``{"target": "en", "source": "ko"}`` (Issue #9).
+
+    ``source``를 비우면 전사에서 검출한 언어를 쓴다.
+    """
+
+    target: str = Field(..., description="번역할 언어 코드(ko·en·ja·zh, 또는 ko-KR·한국어)")
+    source: str | None = Field(
+        default=None,
+        description="원문 언어. 비우면 전사에서 검출한 언어를 쓴다",
+    )
+
+
 def _sha256(text: str) -> str:
     import hashlib
 
@@ -255,6 +268,49 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         if job.state != "done":
             return JSONResponse(status_code=409, content={"id": job.id, "state": job.state, "progress": job.progress})
         return {"id": job.id, "state": job.state, "words": list(job.words)}
+
+    @app.post("/jobs/{job_id}/translate")
+    def translate_job_route(job_id: str, body: TranslationRequest):
+        """전사 결과를 다른 언어로 번역한다(Issue #9).
+
+        본문은 ``{"target": "en"}``이고 ``source``를 주지 않으면 전사에서 검출한
+        언어를 쓴다. 세그먼트마다 ``text``(원문)와 ``translated_text``(번역문)를
+        나란히 주고, ``start``·``end``는 원문 그대로 둔다(AC-2).
+        """
+        from .translate import TranslationError, translate_job
+
+        job = store.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="그런 작업이 없습니다.")
+        if job.state == "failed":
+            return JSONResponse(status_code=409, content={"id": job.id, "state": job.state, "error": job.error})
+        if job.state != "done":
+            return JSONResponse(
+                status_code=409,
+                content={"id": job.id, "state": job.state, "progress": job.progress},
+            )
+        try:
+            result = translate_job(job, settings, body.target, body.source)
+        except UnsupportedLanguage as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except TranslationError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        store.update(job_id, translations={**job.translations, result.target: result.as_dict()})
+        return {"id": job.id, **result.as_dict()}
+
+    @app.get("/jobs/{job_id}/translation/{target}")
+    def get_translation(job_id: str, target: str):
+        """이미 만든 번역을 다시 조회한다(없으면 404)."""
+        try:
+            code = normalize_language(target)
+        except UnsupportedLanguage as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        job = store.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="그런 작업이 없습니다.")
+        if code is None or code not in job.translations:
+            raise HTTPException(status_code=404, detail="그 언어로 번역한 적이 없습니다.")
+        return {"id": job.id, **job.translations[code]}
 
     @app.get("/jobs/{job_id}/export/{fmt}")
     def export_job(job_id: str, fmt: str):
