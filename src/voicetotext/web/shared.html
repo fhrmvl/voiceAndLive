@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>공유된 전사 — voicetotext</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { margin: 0; font: 16px/1.65 -apple-system, "Apple SD Gothic Neo", "Segoe UI", sans-serif;
+         background: #fafafa; color: #16181d; }
+  @media (prefers-color-scheme: dark) { body { background: #14161a; color: #e8eaee; } }
+  main { max-width: 760px; margin: 0 auto; padding: 32px 20px 80px; }
+  header { border-bottom: 1px solid rgba(128,128,128,.25); padding-bottom: 14px; margin-bottom: 24px; }
+  h1 { font-size: 1.5rem; margin: 0 0 6px; }
+  .meta { font-size: .85rem; opacity: .7; }
+  .badge { display: inline-block; font-size: .72rem; letter-spacing: .04em; text-transform: uppercase;
+           border: 1px solid rgba(128,128,128,.45); border-radius: 999px; padding: 1px 9px;
+           margin-left: 8px; vertical-align: middle; opacity: .8; }
+  article { white-space: pre-wrap; word-break: break-word; }
+  .seg { display: grid; grid-template-columns: 64px 1fr; gap: 12px; padding: 6px 0; }
+  .seg time { font-variant-numeric: tabular-nums; font-size: .8rem; opacity: .55; padding-top: 3px; }
+  .speaker { font-weight: 600; }
+  .summary { margin: 28px 0; padding: 16px 18px; border-radius: 12px;
+             background: rgba(128,128,128,.10); }
+  .summary h2 { font-size: 1rem; margin: 0 0 8px; }
+  .summary ul { margin: 6px 0 0; padding-left: 20px; }
+  .empty { opacity: .6; }
+  footer { margin-top: 40px; font-size: .78rem; opacity: .55; }
+  @media (max-width: 520px) { .seg { grid-template-columns: 1fr; gap: 2px; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1 id="title">불러오는 중…</h1>
+    <div class="meta" id="meta"></div>
+  </header>
+  <div id="summary"></div>
+  <div id="body"></div>
+  <footer>읽기 전용 공유입니다 — 이 화면에서는 아무것도 바꿀 수 없습니다.</footer>
+</main>
+<script>
+const token = decodeURIComponent(location.pathname.split("/").pop());
+const SCOPES = { transcript: "전사문", segments: "전사문·시각", full: "전체" };
+
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function clock(seconds) {
+  const total = Math.max(0, Math.floor(Number(seconds) || 0));
+  const h = Math.floor(total / 3600), m = Math.floor((total % 3600) / 60), s = total % 60;
+  const pad = (n) => String(n).padStart(2, "0");
+  return h ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
+function renderSummary(summary, host) {
+  if (!summary) return;
+  const box = el("section", "summary");
+  box.appendChild(el("h2", null, "요약"));
+  if (summary.summary) box.appendChild(el("p", null, summary.summary));
+  for (const [key, label] of [["decisions", "결정"], ["todos", "할 일"]]) {
+    const items = summary[key] || [];
+    if (!items.length) continue;
+    box.appendChild(el("h3", null, label));
+    const list = el("ul");
+    for (const item of items) {
+      list.appendChild(el("li", null, typeof item === "string" ? item : (item.text || "")));
+    }
+    box.appendChild(list);
+  }
+  host.appendChild(box);
+}
+
+async function load() {
+  const title = document.getElementById("title");
+  const meta = document.getElementById("meta");
+  const body = document.getElementById("body");
+  let data;
+  try {
+    const response = await fetch(`/shared/${encodeURIComponent(token)}?format=json`, { headers: { Accept: "application/json" } });
+    if (!response.ok) throw new Error(response.status === 404 ? "공유 링크가 없거나 회수되었습니다." : `불러오지 못했습니다 (${response.status})`);
+    data = await response.json();
+  } catch (error) {
+    title.textContent = "보여 줄 수 없습니다";
+    meta.textContent = error.message;
+    return;
+  }
+  title.textContent = data.filename || "공유된 전사";
+  const bits = [];
+  if (data.created_at) bits.push(new Date(data.created_at * 1000).toLocaleString("ko-KR"));
+  if (data.duration_seconds) bits.push(clock(data.duration_seconds));
+  if (data.language) bits.push(data.language);
+  meta.textContent = bits.join(" · ");
+  meta.appendChild(el("span", "badge", SCOPES[data.scope] || data.scope));
+
+  renderSummary(data.summary, document.getElementById("summary"));
+
+  if (Array.isArray(data.segments) && data.segments.length) {
+    for (const seg of data.segments) {
+      const row = el("div", "seg");
+      row.appendChild(el("time", null, clock(seg.start)));
+      const text = el("div");
+      if (seg.speaker) text.appendChild(el("span", "speaker", `${seg.speaker}: `));
+      text.appendChild(document.createTextNode(seg.text || ""));
+      row.appendChild(text);
+      body.appendChild(row);
+    }
+  } else if (data.text) {
+    body.appendChild(el("article", null, data.text));
+  } else {
+    body.appendChild(el("p", "empty", "전사문이 비어 있습니다."));
+  }
+}
+
+load();
+</script>
+</body>
+</html>
