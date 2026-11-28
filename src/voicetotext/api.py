@@ -93,9 +93,17 @@ def _fallback_segments(job) -> list[dict]:
     ]
 
 
-def _done_job_or_error(store, job_id: str):
-    """완료된 작업이면 Job, 아니면 그대로 돌려줄 오류 응답."""
+def _done_job_or_error(store, job_id: str, settings=None):
+    """완료된 작업이면 Job, 아니면 그대로 돌려줄 오류 응답.
+
+    메모리에 없으면 보관함 색인에서 되살린다 — 서버가 다시 떠도 지난 기록을
+    편집·내보내기할 수 있어야 한다(Issue #12).
+    """
     job = store.get(job_id)
+    if job is None and settings is not None:
+        from .search import restore_job
+
+        job = restore_job(settings, job_id)
     if job is None:
         return JSONResponse(status_code=404, content={"detail": "그런 작업이 없습니다."})
     if job.state == "failed":
@@ -433,12 +441,62 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
             headers=headers,
         )
 
-    @app.get("/editor/{job_id}")
+    # --- 기록 보관함·검색(Issue #12) -------------------------------------
+    @app.get("/recordings")
+    def list_recordings(limit: int = 20, offset: int = 0):
+        """보관한 전사 기록 목록 — 최신순."""
+        from .search import open_index
+
+        index = open_index(settings)
+        items = index.list_recordings(limit=max(1, min(limit, 100)), offset=max(0, offset))
+        return {"items": items, "total": index.count_recordings()}
+
+    @app.get("/recordings/{recording_id}")
+    def get_recording(recording_id: str):
+        """기록 하나의 정보와 세그먼트."""
+        from .search import open_index
+
+        found = open_index(settings).get_recording(recording_id, with_segments=True)
+        if found is None:
+            raise HTTPException(status_code=404, detail="그 기록이 없습니다")
+        return found
+
+    @app.delete("/recordings/{recording_id}")
+    def delete_recording(recording_id: str):
+        """기록을 지운다 — 목록·검색·보관 파일에서 함께 사라진다(AC-4)."""
+        from .search import remove_recording
+
+        if not remove_recording(settings, recording_id):
+            raise HTTPException(status_code=404, detail="그 기록이 없습니다")
+        app.state.store.discard(recording_id)
+        app.state.editors.pop(recording_id, None)
+        return {"id": recording_id, "deleted": True}
+
+    @app.get("/search")
+    def search_recordings(q: str = "", limit: int = 20, recording: str | None = None):
+        """전사문 전문 검색 — 그 말이 나온 세그먼트와 시각을 돌려준다."""
+        from .search import open_index
+
+        if not q.strip():
+            return {"query": q, "items": [], "total": 0}
+        hits = open_index(settings).search(
+            q, limit=max(1, min(limit, 100)), recording_id=recording
+        )
+        return {"query": q, "items": [hit.as_dict() for hit in hits], "total": len(hits)}
+
+    @app.get("/library", response_class=HTMLResponse)
+    def library_page():
+        """기록 목록·검색 화면."""
+        from .web import page
+
+        return page("library.html")
+
+    @app.get("/editor/{job_id}", response_class=HTMLResponse)
     def editor_page(job_id: str):
         """편집 화면(Issue #10) — 파형·전사문을 같은 시간축에 그린다."""
         from .web import page
 
-        return HTMLResponse(page("editor.html"))
+        return page("editor.html")
 
     @app.get("/jobs/{job_id}/edit")
     def get_editable(job_id: str):
@@ -450,7 +508,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         from .edits import edited_job, load_segments, saved_info
         from .waveform import WaveformError, duration_of, peaks
 
-        job = _done_job_or_error(store, job_id)
+        job = _done_job_or_error(store, job_id, settings)
         if not isinstance(job, Job):
             return job
         segments = load_segments(settings, job_id) or [dict(s) for s in job.segments]
@@ -489,7 +547,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         from .edit import EditError, delete, edit_text, merge, split
         from .edits import load_segments, save_segments, saved_info
 
-        job = _done_job_or_error(store, job_id)
+        job = _done_job_or_error(store, job_id, settings)
         if not isinstance(job, Job):
             return job
         existing = load_segments(settings, job_id) or [dict(s) for s in job.segments]
@@ -523,6 +581,13 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         saved_at = save_segments(settings, job_id, segments)
         store.update(job_id, segments_saved_at=saved_at)
+        # 고친 문장이 검색에도 바로 잡히도록 색인을 다시 쓴다(Issue #12).
+        try:
+            from .search import index_job
+
+            index_job(settings, job, segments)
+        except Exception:  # pragma: no cover - 색인은 부가 기능
+            pass
         return {
             "id": job_id,
             "segments": segments,
@@ -540,9 +605,9 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         ``FileResponse``가 Range 요청을 처리하므로 브라우저가 일부만 받아
         원하는 지점부터 바로 재생할 수 있다.
         """
-        job = store.get(job_id)
-        if job is None:
-            raise HTTPException(status_code=404, detail="그런 작업이 없습니다.")
+        job = _done_job_or_error(store, job_id, settings)
+        if not isinstance(job, Job):
+            return job
         if not job.audio_path or not Path(job.audio_path).exists():
             raise HTTPException(status_code=404, detail="이 작업의 오디오가 남아 있지 않습니다.")
         return FileResponse(job.audio_path, media_type="audio/wav", filename=f"{job_id}.wav")
