@@ -33,11 +33,13 @@ curl http://127.0.0.1:8000/jobs/<id>/transcript
 |---|---|---|
 | `GET` | `/health` | 상태 확인 |
 | `GET` | `/capabilities` | 엔진·장치·모델 등급별 디스크 사용량·지원 언어 |
-| `POST` | `/jobs` | 파일 업로드 → 작업 생성 (`202`). `language` 생략 시 자동 검출 |
+| `POST` | `/jobs` | 파일 업로드 → 작업 생성 (`202`). `language` 생략 시 자동 검출, `num_speakers`·`diarize`로 화자 구분 제어 |
 | `GET` | `/jobs/{id}` | 상태·진행률 조회 |
 | `GET` | `/jobs/{id}/transcript` | 완료된 전사문 + `words` 배열 (`409`면 아직 진행 중/실패) |
 | `GET` | `/jobs/{id}/words` | 단어 타임스탬프만 (`[{word, start, end, confidence}]`) |
 | `GET` | `/jobs/{id}/language` | 검출·지정 언어와 신뢰도 |
+| `GET` | `/jobs/{id}/speakers` | 화자 목록과 표시 이름 |
+| `PATCH` | `/jobs/{id}/speakers` | 화자 표시 이름 바꾸기 (`{"labels": {"화자1": "김민수"}}`) |
 | `WS` | `/stream` | 마이크 오디오 실시간 전사 |
 | `GET` | `/sessions/{id}/transcript` | 스트리밍 세션의 확정 전사문 |
 
@@ -75,6 +77,26 @@ Whisper는 한국어 문장 속 영어 단어를 한글 음차로 바꾸는 일�
 | `off` | 힌트 사용 안 함 |
 
 힌트 목록은 `VT_LANGUAGE_HINTS="Zoom,Slack,GitHub"`로 바꾸거나 더한다(`,` 구분, `-`면 끔).
+
+## 화자 구분
+
+`diarize`(기본 `true`)면 전사가 끝난 뒤 화자를 나눠 문장마다 라벨을 붙인다.
+
+```bash
+curl -F "file=@meeting.wav" -F "num_speakers=2" http://127.0.0.1:8000/jobs
+curl http://127.0.0.1:8000/jobs/<id>/transcript     # segments[].speaker, text는 "화자1: …" 형태
+curl http://127.0.0.1:8000/jobs/<id>/speakers
+curl -X PATCH -H "Content-Type: application/json" \
+     -d '{"labels": {"화자1": "김민수", "화자2": "박서연"}}' \
+     http://127.0.0.1:8000/jobs/<id>/speakers
+```
+
+- 기본 경로(`VT_DIARIZATION=embedding`)는 **토큰 없이** 돈다: 발화 구간을 나눠 화자 임베딩
+  (speechbrain ECAPA, Apache-2.0)을 뽑고 군집화한다. 화자 수를 주지 않으면 실루엣 점수로 추정한다.
+- `pyannote` 경로는 품질이 좋지만 모델 가중치가 Hugging Face 게이트라 **무료 토큰과 약관 동의**가
+  필요하다. `VT_HF_TOKEN`이 없으면 실패하지 않고 기본 경로로 내려가며 사유를 `diarization.note`에 남긴다.
+- 화자 라벨은 등장 순서대로 `화자1`, `화자2`… 이고, `PATCH`로 붙인 이름은 이후 조회에 그대로 쓰인다.
+- 화자 분리가 실패해도 전사는 살린다 — 라벨 없이 끝내고 사유만 남긴다.
 
 ## 단어 타임스탬프
 
@@ -144,6 +166,9 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 | `VT_LANGUAGE_THRESHOLD` | `0.5` | 검출 신뢰도가 이보다 낮으면 `low_confidence` |
 | `VT_LANGUAGE_HINTS` | (내장 목록) | 코드 스위칭용 어휘 힌트(`,` 구분, `-`면 끔) |
 | `VT_HINT_POLICY` | `auto` | `auto`·`always`·`off` |
+| `VT_DIARIZATION` | `embedding` | `embedding`(토큰 불필요)·`pyannote`(무료 HF 토큰) |
+| `VT_HF_TOKEN` | (없음) | pyannote 경로에만 필요. 비우면 자동으로 embedding |
+| `VT_MAX_SPEAKERS` | `8` | 자동 추정 상한 |
 
 첫 전사 때 모델을 내려받는다(Hugging Face, 무료). 이후에는 로컬 캐시만 쓴다.
 
@@ -155,9 +180,10 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 
 실제 엔진 검증은 `docs/verification-issue-4.md`(파일 전사), `docs/verification-issue-5.md`(실시간),
 `docs/verification-issue-15.md`(엔진 3종·장치 감지·오프라인), `docs/verification-issue-7.md`
-(단어 타임스탬프·경계 보정), `docs/verification-issue-8.md`(다국어·언어 검출)에 결과를 남겼다.
+(단어 타임스탬프·경계 보정), `docs/verification-issue-8.md`(다국어·언어 검출),
+`docs/verification-issue-6.md`(화자 구분)에 결과를 남겼다.
 
 ## 범위
 
 이 단계는 파일 전사(#4), 실시간 마이크(#5), 엔진·장치 선택(#15), 단어 타임스탬프(#7),
-다국어·언어 자동 검출(#8)을 다룬다. 화자 분리(#6), 내보내기(#11)는 후속 이슈다.
+다국어·언어 자동 검출(#8), 화자 구분(#6)을 다룬다. 내보내기(#11)는 후속 이슈다.

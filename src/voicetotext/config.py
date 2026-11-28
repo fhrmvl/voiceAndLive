@@ -44,3 +44,6 @@ class Settings:
     language_hints: str = os.environ.get("VT_LANGUAGE_HINTS", "")
     # 어휘 힌트 정책: auto(기본, 라틴 표기가 없을 때만 재시도) · always · off
     hint_policy: str = os.environ.get("VT_HINT_POLICY", "auto")
+    # 화자 분리(Issue #6): embedding(기본, 토큰 불필요) · pyannote(무료 HF 토큰 필요)
+    diarization: str = os.environ.get("VT_DIARIZATION", "embedding")
+    hf_token: str = os.environ.get("HF_TOKEN", "")
