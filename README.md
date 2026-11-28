@@ -40,6 +40,7 @@ curl http://127.0.0.1:8000/jobs/<id>/transcript
 | `GET` | `/jobs/{id}/language` | 검출·지정 언어와 신뢰도 |
 | `GET` | `/jobs/{id}/speakers` | 화자 목록과 표시 이름 |
 | `PATCH` | `/jobs/{id}/speakers` | 화자 표시 이름 바꾸기 (`{"labels": {"화자1": "김민수"}}`) |
+| `GET` | `/jobs/{id}/export/{fmt}` | 전사 결과 내려받기 — `srt`·`vtt`·`txt`·`json` |
 | `WS` | `/stream` | 마이크 오디오 실시간 전사 |
 | `GET` | `/sessions/{id}/transcript` | 스트리밍 세션의 확정 전사문 |
 
@@ -97,6 +98,28 @@ curl -X PATCH -H "Content-Type: application/json" \
   필요하다. `VT_HF_TOKEN`이 없으면 실패하지 않고 기본 경로로 내려가며 사유를 `diarization.note`에 남긴다.
 - 화자 라벨은 등장 순서대로 `화자1`, `화자2`… 이고, `PATCH`로 붙인 이름은 이후 조회에 그대로 쓰인다.
 - 화자 분리가 실패해도 전사는 살린다 — 라벨 없이 끝내고 사유만 남긴다.
+
+## 내보내기 (SRT·WebVTT·TXT·JSON)
+
+`GET /jobs/{id}/export/{fmt}`로 전사 결과를 파일로 받는다. 네 형식 모두 화자 라벨을 쓰고,
+라벨을 바꾼 뒤 받으면 바뀐 이름이 나온다.
+
+```bash
+curl -OJ http://127.0.0.1:8000/jobs/<id>/export/srt
+```
+
+| `fmt` | Content-Type | 내용 |
+|---|---|---|
+| `srt` | `application/x-subrip` | `HH:MM:SS,mmm` 타임코드, 화자 라벨 접두(`화자1: …`) |
+| `vtt` | `text/vtt; charset=utf-8` | `WEBVTT` 헤더, `HH:MM:SS.mmm`(쉼표 아님) |
+| `txt` | `text/plain; charset=utf-8` | 화자별 문단, 타임코드 없음 |
+| `json` | `application/json` | `segments`·`words`·`speakers`·`language` 포함 |
+
+- 같은 작업·같은 형식은 **같은 바이트**를 준다(내려받은 파일을 그대로 비교할 수 있다).
+  `X-Content-SHA256` 헤더로 확인할 수 있다.
+- 지원하지 않는 형식은 `415`, 아직 진행 중이면 `409`.
+- 시각은 반올림해 3자리까지 쓴다(59.999초 → `00:00:59,999`). 세그먼트가 비었는데 전사문이
+  있으면 전사문으로 대체 세그먼트를 만들어 빈 파일을 내보내지 않는다.
 
 ## 단어 타임스탬프
 
@@ -181,9 +204,9 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 실제 엔진 검증은 `docs/verification-issue-4.md`(파일 전사), `docs/verification-issue-5.md`(실시간),
 `docs/verification-issue-15.md`(엔진 3종·장치 감지·오프라인), `docs/verification-issue-7.md`
 (단어 타임스탬프·경계 보정), `docs/verification-issue-8.md`(다국어·언어 검출),
-`docs/verification-issue-6.md`(화자 구분)에 결과를 남겼다.
+`docs/verification-issue-6.md`(화자 구분), `docs/verification-issue-11.md`(내보내기)에 결과를 남겼다.
 
 ## 범위
 
 이 단계는 파일 전사(#4), 실시간 마이크(#5), 엔진·장치 선택(#15), 단어 타임스탬프(#7),
-다국어·언어 자동 검출(#8), 화자 구분(#6)을 다룬다. 내보내기(#11)는 후속 이슈다.
+다국어·언어 자동 검출(#8), 화자 구분(#6), 내보내기(#11)를 다룬다.
