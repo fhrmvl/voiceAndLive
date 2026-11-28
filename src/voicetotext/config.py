@@ -32,3 +32,5 @@ class Settings:
     max_upload_bytes: int = _int("VT_MAX_UPLOAD_BYTES", 2 * 1024 * 1024 * 1024)
     work_dir: str = os.environ.get("VT_WORK_DIR", "/tmp/voicetotext")
     sample_rate: int = 16_000
+    vad: str = os.environ.get("VT_VAD", "silero")
+    stream_silence_ms: int = _int("VT_STREAM_SILENCE_MS", 1000)

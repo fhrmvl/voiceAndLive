@@ -11,7 +11,7 @@
 ```bash
 brew install ffmpeg          # macOS
 python3.11 -m venv .venv
-.venv/bin/pip install -e '.[whisper,dev]'
+.venv/bin/pip install -e '.[whisper,vad,dev]'   # vad: Silero VAD(torch) — 없으면 에너지 VAD
 ```
 
 ## 실행
@@ -34,8 +34,34 @@ curl http://127.0.0.1:8000/jobs/<id>/transcript
 | `POST` | `/jobs` | 파일 업로드 → 작업 생성 (`202`) |
 | `GET` | `/jobs/{id}` | 상태·진행률 조회 |
 | `GET` | `/jobs/{id}/transcript` | 완료된 전사문 (`409`면 아직 진행 중/실패) |
+| `WS` | `/stream` | 마이크 오디오 실시간 전사 |
+| `GET` | `/sessions/{id}/transcript` | 스트리밍 세션의 확정 전사문 |
 
 작업 상태: `queued → running → done | failed`.
+
+## 실시간 전사 (`/stream`)
+
+16 kHz 모노 PCM16 바이트를 WebSocket으로 보낸다. 연결하면 먼저 세션을 연다.
+
+```js
+const ws = new WebSocket("ws://127.0.0.1:8000/stream");
+ws.onopen = () => ws.send(JSON.stringify({ session_id: null }));
+ws.onmessage = (e) => {
+  const m = JSON.parse(e.data);
+  if (m.type === "ready") sessionId = m.session_id;   // 재연결 때 이 값을 다시 보낸다
+  if (m.type === "interim") show(m.text);             // 말하는 중 부분 전사문
+  if (m.type === "final") append(m.segment, m.text);  // 발화 확정
+};
+// 마이크 → AudioWorklet/ScriptProcessor 로 16k PCM16 을 만들어 ws.send(buffer)
+```
+
+- `{"type":"ready", session_id, segments, text}` — 세션 열림(재연결이면 이전 확정문 포함)
+- `{"type":"interim", text, session_text}` — 부분 전사문(0.5초 간격 제한)
+- `{"type":"final", segment:{segment_id,start,end,text}, text}` — 발화 확정
+- 텍스트 `stop`을 보내면 남은 발화를 확정하고 `{"type":"closed", text}`로 닫는다
+
+VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 끊겨도 확정문은 서버에 남고,
+같은 `session_id`로 다시 붙으면 `ready`에 실려 온다.
 
 ## 지원 형식
 
@@ -54,6 +80,8 @@ curl http://127.0.0.1:8000/jobs/<id>/transcript
 | `VT_CHUNK_SECONDS` | `300` | 구간 분할 길이(초) |
 | `VT_MAX_UPLOAD_BYTES` | `2147483648` | 업로드 상한(2 GiB) |
 | `VT_WORK_DIR` | `/tmp/voicetotext` | 작업 폴더 상위 경로 |
+| `VT_VAD` | `silero` | `silero` 또는 `energy`(의존성 없음) |
+| `VT_STREAM_SILENCE_MS` | `1000` | 이만큼 조용하면 발화를 확정한다 |
 
 첫 전사 때 모델을 내려받는다(Hugging Face, 무료). 이후에는 로컬 캐시만 쓴다.
 
@@ -63,9 +91,10 @@ curl http://127.0.0.1:8000/jobs/<id>/transcript
 .venv/bin/python -m pytest -q          # 단위·API 테스트 (가짜 엔진, 오디오 합성)
 ```
 
-실제 엔진 검증은 `docs/verification-issue-4.md`에 결과를 남겼다.
+실제 엔진 검증은 `docs/verification-issue-4.md`(파일 전사), `docs/verification-issue-5.md`(실시간)에
+결과를 남겼다. 두 문서는 합성 음성으로 부분·확정 지연과 VAD 분할을 실제 엔진에서 측정한 기록이다.
 
 ## 범위
 
-이 단계는 파일 전사만 다룬다. 실시간 마이크(#5), 화자 분리(#6), 단어 타임스탬프(#7),
+이 단계는 파일 전사(#4)와 실시간 마이크(#5)를 다룬다. 화자 분리(#6), 단어 타임스탬프(#7),
 내보내기(#11)는 후속 이슈다.

@@ -1,6 +1,7 @@
-# 음성전사 단위·API 검증 (Issue #4)
+# 음성전사 단위·API 검증 (Issue #4, #5)
 # workflow:issue-validation은 MR의 Issue 계약을 본다(.gitlab/ci/workflow.yml).
-# 이 잡은 코드가 실제로 도는지 본다.
+# 이 잡은 코드가 실제로 도는지 본다. 무거운 선택 의존성(torch·faster-whisper)은
+# 설치하지 않고, 테스트는 가짜 엔진과 에너지 VAD로 돌며 Silero 테스트는 건너뛴다.
 voice:text-api:
   stage: test
   image: python:3.11-slim
