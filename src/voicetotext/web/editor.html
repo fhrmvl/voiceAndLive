@@ -319,6 +319,17 @@ async function verifySaved(savedAt) {
 }
 
 /* ---------- 재생 ---------- */
+function seekTo(seconds) {
+  // 메타데이터가 오기 전에 currentTime을 지정하면 브라우저가 무시한다(0으로 되돌아간다).
+  // 그래서 로드가 끝난 뒤에 옮긴다 — 검색에서 `?t=`로 들어올 때 바로 이 경우다.
+  const apply = () => {
+    try { el.audio.currentTime = seconds; } catch (_) { /* 아직 못 옮김 */ }
+  };
+  if (el.audio.readyState >= 1) apply();
+  else el.audio.addEventListener('loadedmetadata', apply, { once: true });
+  movePlayhead(seconds);
+}
+
 function playFrom(seconds, index) {
   state.active = index;
   if (index !== undefined) {
@@ -328,9 +339,8 @@ function playFrom(seconds, index) {
   }
   drawRegions();
   if (!el.audio.src) { movePlayhead(seconds); return; }
-  el.audio.currentTime = seconds;
+  seekTo(seconds);
   el.audio.play().catch(() => {});
-  movePlayhead(seconds);
 }
 
 el.audio.addEventListener('timeupdate', () => movePlayhead(el.audio.currentTime));
@@ -367,7 +377,17 @@ el.undo.addEventListener('click', () => apply({ operation: 'undo' }));
 el.redo.addEventListener('click', () => apply({ operation: 'redo' }));
 window.addEventListener('resize', () => requestAnimationFrame(drawRegions));
 
-load();
+// 검색 결과에서 넘어올 때 `?t=12.5`처럼 시각을 받으면 그 지점부터 들려준다(Issue #12).
+const jumpTo = parseFloat(new URLSearchParams(location.search).get('t') || '');
+
+load().then(() => {
+  if (!Number.isFinite(jumpTo) || !state.duration) return;
+  const seconds = Math.max(0, Math.min(jumpTo, state.duration));
+  const index = state.segments.findIndex((s) => seconds >= s.start && seconds < s.end);
+  playFrom(seconds, index >= 0 ? index : undefined);
+  const target = el.list.children[index >= 0 ? index : 0];
+  if (target) target.scrollIntoView({ block: 'center' });
+});
 </script>
 </body>
 </html>

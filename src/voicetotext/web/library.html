@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>보관함 — voicetotext</title>
+<style>
+  :root { color-scheme: light dark; --line: #e5e7eb; --dim: #6b7280; --accent: #2563eb; }
+  @media (prefers-color-scheme: dark) { :root { --line: #2f3540; --dim: #9aa4b2; --accent: #7aa7ff; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.55 -apple-system, "Apple SD Gothic Neo", "Segoe UI", sans-serif; }
+  header { display: flex; align-items: center; gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--line); }
+  h1 { margin: 0; font-size: 17px; }
+  .grow { flex: 1; }
+  a { color: var(--accent); text-decoration: none; }
+  main { padding: 18px 20px 60px; max-width: 980px; }
+  form.search { display: flex; gap: 8px; margin-bottom: 18px; }
+  input[type=search] { flex: 1; padding: 9px 12px; font: inherit; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: inherit; }
+  button { padding: 8px 13px; font: inherit; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: inherit; cursor: pointer; }
+  button:hover { border-color: var(--accent); color: var(--accent); }
+  .row { display: flex; gap: 12px; align-items: baseline; padding: 11px 2px; border-bottom: 1px solid var(--line); }
+  .row .meta { color: var(--dim); font-size: 13px; white-space: nowrap; }
+  .row .name { flex: 1; font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
+  .hit { padding: 10px 2px; border-bottom: 1px solid var(--line); }
+  .hit .where { color: var(--dim); font-size: 13px; }
+  .hit .text { margin-top: 2px; }
+  mark { background: #fde68a; color: #111; border-radius: 3px; }
+  .empty { color: var(--dim); padding: 22px 0; }
+  .del { color: var(--dim); }
+  .del:hover { color: #dc2626; border-color: #dc2626; }
+  .count { color: var(--dim); font-size: 13px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>보관함</h1>
+  <span class="count" id="count"></span>
+  <span class="grow"></span>
+  <a href="/">새 전사</a>
+</header>
+<main>
+  <form class="search" id="search-form" role="search">
+    <input type="search" id="q" placeholder="전사문 속 말 찾기 — 예: 예산" autocomplete="off" aria-label="검색어">
+    <button type="submit">찾기</button>
+  </form>
+  <div id="out" aria-live="polite"></div>
+</main>
+<script>
+const el = {
+  q: document.getElementById('q'),
+  out: document.getElementById('out'),
+  count: document.getElementById('count'),
+};
+
+function clock(seconds) {
+  const total = Math.max(0, Math.round(seconds));
+  const m = String(Math.floor(total / 60)).padStart(2, '0');
+  const s = String(total % 60).padStart(2, '0');
+  return `${m}:${s}`;
+}
+
+function when(epochSeconds) {
+  return new Date(epochSeconds * 1000).toLocaleString('ko-KR', { dateStyle: 'medium', timeStyle: 'short' });
+}
+
+function markIt(text, spans) {
+  // 서버가 준 [시작, 끝) 구간에만 <mark>를 두른다 — HTML을 그대로 넣지 않는다.
+  const node = document.createElement('span');
+  let at = 0;
+  for (const [start, end] of spans || []) {
+    if (start > at) node.append(text.slice(at, start));
+    const mark = document.createElement('mark');
+    mark.textContent = text.slice(start, end);
+    node.append(mark);
+    at = end;
+  }
+  node.append(text.slice(at));
+  return node;
+}
+
+async function loadList() {
+  const res = await fetch('/recordings?limit=50');
+  const body = await res.json();
+  el.count.textContent = body.total ? `${body.total}건` : '';
+  if (!body.items.length) {
+    el.out.replaceChildren(Object.assign(document.createElement('p'), {
+      className: 'empty',
+      textContent: '아직 보관한 전사가 없습니다. 위에서 파일을 전사하면 여기에 쌓입니다.',
+    }));
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const item of body.items) {
+    const row = document.createElement('div');
+    row.className = 'row';
+    row.dataset.id = item.id;
+
+    const name = document.createElement('a');
+    name.className = 'name';
+    name.href = `/editor/${item.id}`;
+    name.textContent = item.filename;
+
+    const meta = document.createElement('span');
+    meta.className = 'meta';
+    const parts = [when(item.created_at), clock(item.duration_seconds)];
+    if (item.speaker_count) parts.push(`화자 ${item.speaker_count}`);
+    parts.push(`문장 ${item.segment_count}`);
+    meta.textContent = parts.join(' · ');
+
+    const del = document.createElement('button');
+    del.className = 'del';
+    del.type = 'button';
+    del.textContent = '지우기';
+    del.addEventListener('click', () => remove(item.id, item.filename));
+
+    row.append(name, meta, del);
+    frag.append(row);
+  }
+  el.out.replaceChildren(frag);
+}
+
+async function remove(id, filename) {
+  if (!confirm(`"${filename}" 기록을 지울까요? 되돌릴 수 없습니다.`)) return;
+  const res = await fetch(`/recordings/${id}`, { method: 'DELETE' });
+  if (!res.ok) {
+    alert('지우지 못했습니다.');
+    return;
+  }
+  await run();
+}
+
+async function runSearch(query) {
+  const res = await fetch(`/search?q=${encodeURIComponent(query)}&limit=50`);
+  const body = await res.json();
+  el.count.textContent = body.total ? `${body.total}곳` : '';
+  if (!body.items.length) {
+    el.out.replaceChildren(Object.assign(document.createElement('p'), {
+      className: 'empty',
+      textContent: `"${query}"가 나온 곳을 찾지 못했습니다.`,
+    }));
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const hit of body.items) {
+    const box = document.createElement('div');
+    box.className = 'hit';
+
+    const where = document.createElement('div');
+    where.className = 'where';
+    where.textContent = `${hit.filename} · ${clock(hit.start)}${hit.speaker ? ' · ' + hit.speaker : ''}`;
+
+    const link = document.createElement('a');
+    link.href = `/editor/${hit.recording_id}?t=${hit.start}`;
+    link.className = 'text';
+    link.setAttribute('aria-label', `${clock(hit.start)} 지점부터 재생`);
+    link.append(markIt(hit.text, hit.highlights));
+
+    box.append(where, link);
+    frag.append(box);
+  }
+  el.out.replaceChildren(frag);
+}
+
+async function run() {
+  const query = el.q.value.trim();
+  return query ? runSearch(query) : loadList();
+}
+
+document.getElementById('search-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const query = el.q.value.trim();
+  // 검색어를 주소에 남겨 새로고침·뒤로가기에도 결과가 유지되게 한다.
+  history.replaceState(null, '', query ? `?q=${encodeURIComponent(query)}` : location.pathname);
+  run();
+});
+
+el.q.addEventListener('input', () => {
+  clearTimeout(el.q._timer);
+  el.q._timer = setTimeout(run, 220);
+});
+
+const initial = new URLSearchParams(location.search).get('q') || '';
+el.q.value = initial;
+run();
+</script>
+</body>
+</html>

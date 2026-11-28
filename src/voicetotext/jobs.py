@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import logging
 import shutil
 import threading
 import time
@@ -307,6 +308,14 @@ def run_job(
         # 편집 화면이 재생·파형을 그리려면 오디오가 남아 있어야 한다.
         # work_dir은 곧 지워지므로 data_dir에 복사해 둔다(Issue #10).
         _keep_for_editor(store, settings, job_id, audio)
+        # 기록 보관함에 넣는다(Issue #12) — 색인 실패가 전사 결과를 망치지는 않는다.
+        # 다만 조용히 넘기면 색인이 비어도 모르므로 사유는 로그에 남긴다.
+        try:
+            from .search import index_job
+
+            index_job(settings, store.get(job_id))
+        except Exception:  # pragma: no cover - 색인은 부가 기능
+            logging.getLogger(__name__).warning("기록 색인 실패: %s", job_id, exc_info=True)
         store.update(job_id, progress=100, state="done")
     except MediaError as exc:
         store.update(job_id, state="failed", error=str(exc))
