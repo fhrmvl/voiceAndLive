@@ -34,6 +34,8 @@ class Settings:
     chunk_seconds: int = _int("VT_CHUNK_SECONDS", 300)
     max_upload_bytes: int = _int("VT_MAX_UPLOAD_BYTES", 2 * 1024 * 1024 * 1024)
     work_dir: str = os.environ.get("VT_WORK_DIR", "/tmp/voicetotext")
+    # 편집 결과·재생용 오디오를 남기는 곳(Issue #10). work_dir과 달리 지우지 않는다.
+    data_dir: str = os.environ.get("VT_DATA_DIR", "/tmp/voicetotext-data")
     sample_rate: int = 16_000
     vad: str = os.environ.get("VT_VAD", "silero")
     stream_silence_ms: int = _int("VT_STREAM_SILENCE_MS", 1000)

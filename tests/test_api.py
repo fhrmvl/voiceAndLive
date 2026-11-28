@@ -21,6 +21,8 @@ def make_settings(tmp_path: Path, **overrides) -> Settings:
         chunk_seconds=300,
         max_upload_bytes=50 * 1024 * 1024,
         work_dir=str(tmp_path / "work"),
+        # 편집 결과는 작업 폴더와 별개로 남는다(Issue #10) — 테스트마다 따로 둔다.
+        data_dir=str(tmp_path / "data"),
     )
     base.update(overrides)
     return Settings(**base)
