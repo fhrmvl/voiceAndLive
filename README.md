@@ -47,6 +47,13 @@ curl http://127.0.0.1:8000/jobs/<id>/transcript
 | `POST` | `/jobs/{id}/edit` | 편집 한 단계 — `text`·`split`·`merge`·`delete`·`undo`·`redo` |
 | `GET` | `/jobs/{id}/audio` | 재생용 오디오 (`Range` 지원) |
 | `GET` | `/editor/{id}` | 브라우저 편집 화면 |
+| `POST` | `/jobs/{id}/summarize` | 로컬 모델로 요약 (요약·주제·결정·할 일·감정) |
+| `GET` | `/jobs/{id}/summary` | 이미 만든 요약 다시 보기 |
+| `GET` | `/recordings` | 보관함 — 전사 기록 목록(최신순) |
+| `GET` | `/recordings/{id}` | 기록 하나의 메타정보 |
+| `DELETE` | `/recordings/{id}` | 기록 삭제 (목록·검색에서도 사라짐) |
+| `GET` | `/search` | 전사문 검색 (`?q=`) |
+| `GET` | `/library` | 보관함·검색 화면 |
 | `WS` | `/stream` | 마이크 오디오 실시간 전사 |
 | `GET` | `/sessions/{id}/transcript` | 스트리밍 세션의 확정 전사문 |
 
@@ -193,6 +200,73 @@ curl -X POST http://127.0.0.1:8000/jobs/<id>/edit -H 'content-type: application/
 편집 결과와 재생용 오디오는 작업 폴더와 별개인 `VT_DATA_DIR/<job_id>/`에 둔다(작업 폴더는
 전사가 끝나면 지워진다). 상세 검증: `docs/verification-issue-10.md`.
 
+## 보관함과 검색
+
+전사 기록을 모아 두고 문구로 찾는다. 화면은 `/library`(첫 화면 `/`에서도 들어간다).
+
+```bash
+curl 'http://127.0.0.1:8000/recordings?limit=20'      # 최신순 목록
+curl 'http://127.0.0.1:8000/search?q=예산'             # 전문 검색
+curl -X DELETE http://127.0.0.1:8000/recordings/<id>   # 삭제
+```
+
+- 색인은 SQLite **FTS5**다. 따로 띄울 서버가 없다.
+- 한국어는 **음절 bigram**으로 토큰화한다. 형태소 분석기 없이도 조사가 붙은 형태를 찾는다
+  (`예산` → `예산은`, `예산을`).
+- 검색 결과는 문장 단위로 나오고, 어느 기록의 **몇 초**인지 함께 준다. 화면에서 결과를 누르면
+  편집기가 그 시각부터 재생한다(`/editor/<id>?t=12.5`).
+- 편집한 문장은 저장할 때 색인도 같이 갱신한다(고친 문장으로 찾힌다).
+- 기록 100건에서 검색 300ms 이내.
+- 상세 검증: `docs/verification-issue-12.md`.
+
+## 요약
+
+전사문을 **로컬 소형 언어모델**로 요약한다. 유료 API를 부르지 않는다.
+
+```bash
+curl -X POST http://127.0.0.1:8000/jobs/<id>/summarize
+curl http://127.0.0.1:8000/jobs/<id>/summary     # 이미 만든 요약
+```
+
+```json
+{
+  "summary": "예산을 10퍼센트 증액하기로 결정하고, 보고서는 다음 주 금요일까지 제출합니다.",
+  "topics": ["예산", "보고서", "백업"],
+  "decisions": ["예산 10퍼센트 증액 결정"],
+  "todos": [
+    {"text": "보고서 제출", "evidence": "김 대리님이 다음 주 금요일까지 보고서를 제출해 주세요.",
+     "start": 62.5, "speaker": "화자1", "speaker_name": "박 팀장"}
+  ],
+  "sentiment": "긍정적",
+  "model": "qwen2.5:1.5b-instruct", "backend": "ollama",
+  "chunks": 1, "budget_seconds": 3600.0, "within_budget": true,
+  "notes": []
+}
+```
+
+### 준비 (둘 다 무료·오픈 가중치)
+
+| `VT_SUMMARIZER` | 방식 | 준비 |
+|---|---|---|
+| `ollama`(기본) | Ollama 로컬 서버(`127.0.0.1:11434`) | `brew install ollama && ollama pull qwen2.5:1.5b-instruct` |
+| `llamacpp` | llama.cpp 서버(`127.0.0.1:8080`, OpenAI 호환) | `llama-server -m <모델.gguf> --port 8080` |
+| `none` | 끔 — 요약 API가 `503` | — |
+
+- 주소는 **로컬만** 받는다. 외부 주소를 주면 `SummaryError`로 거절한다(요약문이 밖으로 나가지 않는다).
+- 모델 응답은 `format: json`으로 강제한다. 이게 없으면 작은 모델이 지시문을 값으로 베낀다.
+
+### 동작 방식
+
+- 전사문이 길면 `VT_SUMMARIZE_CHUNK_CHARS`(기본 2,500자)로 나눠 요약하고 **코드로 합친다**.
+  합치기를 모델에 맡기면 형식을 잃기 쉬웠다.
+- 작은 모델이 긴 입력에서 스키마를 잃으면 **구간을 반으로 나눠 다시 묻는다**(최대 3단계).
+- 요약문의 고유명사·숫자는 원문에 있는 것만 남긴다. 없는 것은 문장째로 뺀다.
+  `10%`·`10 %`·`10퍼센트`는 같은 숫자로 본다(ASR 표기 차이).
+- 할 일의 **근거는 모델이 아니라 코드가** 원문 세그먼트에서 고른다. 근거를 못 찾으면 숨기지 않고
+  `evidence: null`과 사유를 남긴다.
+- 처리가 전사 길이의 2배를 넘었는지 `within_budget`으로 알려 준다.
+- 상세 검증: `docs/verification-issue-13.md`.
+
 ## 단어 타임스탬프
 
 `/jobs/{id}/transcript`는 `text`와 함께 `words`를 준다. 시각은 초 단위이고 파일 시작 기준이다.
@@ -269,6 +343,12 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 | `VT_DIARIZATION` | `embedding` | `embedding`(토큰 불필요)·`pyannote`(무료 HF 토큰) |
 | `VT_HF_TOKEN` | (없음) | pyannote 경로에만 필요. 비우면 자동으로 embedding |
 | `VT_MAX_SPEAKERS` | `8` | 자동 추정 상한 |
+| `VT_SUMMARIZER` | `ollama` | `ollama`·`llamacpp`·`none` |
+| `VT_SUMMARIZE_MODEL` | `qwen2.5:1.5b-instruct` | 로컬 모델 이름 |
+| `VT_SUMMARIZE_URL` | `http://127.0.0.1:11434` | Ollama 주소(로컬만) |
+| `VT_SUMMARIZE_LLAMACPP_URL` | `http://127.0.0.1:8080` | llama.cpp 주소(로컬만) |
+| `VT_SUMMARIZE_CHUNK_CHARS` | `2500` | 나눠 요약하는 글자 수 |
+| `VT_SUMMARIZE_TIMEOUT` | `300` | 모델 응답 제한(초) |
 
 첫 전사 때 모델을 내려받는다(Hugging Face, 무료). 이후에는 로컬 캐시만 쓴다.
 
@@ -282,10 +362,12 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 `docs/verification-issue-15.md`(엔진 3종·장치 감지·오프라인), `docs/verification-issue-7.md`
 (단어 타임스탬프·경계 보정), `docs/verification-issue-8.md`(다국어·언어 검출),
 `docs/verification-issue-6.md`(화자 구분), `docs/verification-issue-11.md`(내보내기),
-`docs/verification-issue-9.md`(번역), `docs/verification-issue-10.md`(편집기)에 결과를 남겼다.
+`docs/verification-issue-9.md`(번역), `docs/verification-issue-10.md`(편집기),
+`docs/verification-issue-12.md`(검색·보관함), `docs/verification-issue-13.md`(요약)에 결과를 남겼다.
 편집기는 실제 Chromium으로 화면까지 확인한다(파형 픽셀 검사, 클릭 → 재생 위치, 되돌리기).
 
 ## 범위
 
 이 단계는 파일 전사(#4), 실시간 마이크(#5), 엔진·장치 선택(#15), 단어 타임스탬프(#7),
-다국어·언어 자동 검출(#8), 화자 구분(#6), 내보내기(#11), 번역(#9), 편집기(#10)를 다룬다.
+다국어·언어 자동 검출(#8), 화자 구분(#6), 내보내기(#11), 번역(#9), 편집기(#10),
+검색·보관함(#12), 요약(#13)을 다룬다.
