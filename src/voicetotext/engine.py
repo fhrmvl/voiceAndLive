@@ -163,9 +163,12 @@ class WhisperCppEngine:
         return proc.stdout.strip()
 
 
-def build_engine(settings: Settings) -> Engine:
-    """설정에 맞는 엔진을 고르고, 못 쓰면 대체 엔진으로 넘어간다."""
-    factories = {
+def build_engine(settings: Settings, factories: dict | None = None) -> Engine:
+    """설정에 맞는 엔진을 고르고, 못 쓰면 대체 엔진으로 넘어간다.
+
+    ``factories``는 시험용 주입점이다. 넘기지 않으면 실제 엔진 생성기를 쓴다.
+    """
+    factories = factories or {
         "faster-whisper": lambda: FasterWhisperEngine(
             settings.model_size, settings.device, settings.download_root
         ),

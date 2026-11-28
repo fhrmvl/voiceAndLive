@@ -9,6 +9,7 @@ import pytest
 from voicetotext.config import Settings
 from voicetotext.devices import DEVICE_CPU, detect_devices, resolve_device
 from voicetotext.engine import ENGINES, build_engine
+from voicetotext.media import MediaError
 from voicetotext.models import MODEL_TIERS, human_size, model_tiers
 
 
@@ -63,21 +64,50 @@ def test_human_size_formats():
     assert human_size(3 * 1024**3) == "3.0 GB"
 
 
+class _Stub:
+    """엔진 없이 선택 로직만 보기 위한 가짜 엔진."""
+
+    def __init__(self, name: str, available: bool = True, device: str = "cpu") -> None:
+        self.name = name
+        self.device = device
+        self._available = available
+
+    def available(self) -> bool:
+        return self._available
+
+    def transcribe(self, path):  # pragma: no cover - 선택 검사에서는 쓰지 않는다
+        raise NotImplementedError
+
+
 def test_build_engine_logs_selected_engine(caplog):
-    """AC-1: 고른 엔진 이름이 로그에 남는다."""
+    """AC-1: 고른 엔진 이름이 로그에 남는다(엔진 설치와 무관하게 검사)."""
+    factories = {"faster-whisper": lambda: _Stub("faster-whisper")}
     with caplog.at_level(logging.INFO, logger="voicetotext.engine"):
-        engine = build_engine(Settings(engine="faster-whisper", model_size="tiny"))
-    assert engine.name in ENGINES
+        engine = build_engine(Settings(engine="faster-whisper", model_size="tiny"), factories)
+    assert engine.name == "faster-whisper"
     assert "engine selected" in caplog.text
 
 
-def test_build_engine_falls_back_when_requested_missing():
-    """없는 엔진을 골라도 설치된 엔진으로 넘어가고 이유를 남긴다."""
-    settings = Settings(engine="whisper.cpp", whisper_cpp_model="/nope/missing.bin")
-    engine = build_engine(settings)
-    assert engine.name != "whisper.cpp"
+def test_build_engine_falls_back_when_requested_missing(caplog):
+    """고른 엔진이 없으면 설치된 엔진으로 넘어가고 그 사실을 남긴다."""
+    factories = {
+        "whisper.cpp": lambda: _Stub("whisper.cpp", available=False),
+        "faster-whisper": lambda: _Stub("faster-whisper"),
+    }
+    with caplog.at_level(logging.WARNING, logger="voicetotext.engine"):
+        engine = build_engine(Settings(engine="whisper.cpp"), factories)
+    assert engine.name == "faster-whisper"
+    assert "engine fallback" in caplog.text
+
+
+def test_build_engine_refuses_when_nothing_available():
+    """아무 엔진도 쓸 수 없으면 조용히 넘어가지 않고 이유를 담아 거절한다."""
+    factories = {name: (lambda n=name: _Stub(n, available=False)) for name in ENGINES}
+    with pytest.raises(MediaError, match="사용할 수 있는 전사 엔진이 없습니다"):
+        build_engine(Settings(engine="faster-whisper"), factories)
 
 
 def test_engine_exposes_device():
-    engine = build_engine(Settings(engine="faster-whisper", device="cpu"))
+    """AC-1: 엔진이 실제로 쓸 장치를 밝힌다."""
+    engine = _Stub("faster-whisper", device="cpu")
     assert engine.device == "cpu"
