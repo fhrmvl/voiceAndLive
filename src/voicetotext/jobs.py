@@ -17,6 +17,7 @@ from .config import Settings
 from .engine import Engine
 from .language import language_info, normalize_language
 from .media import MediaError, cut_chunk, extract_audio, plan_chunks, probe_duration
+from .repeats import clean_repeats, looks_hallucinated
 from .words import clamp_words, refine_words, shift_words, transcribe_words
 
 
@@ -152,21 +153,51 @@ def _transcribe_with_policy(
 ) -> tuple[list[dict] | None, object]:
     """어휘 힌트 정책에 따라 한 구간을 전사한다(Issue #8 AC-3).
 
-    ``auto``는 힌트를 붙여 전사하고, 결과가 힌트 단어로 뒤덮였을 때만(힌트가
+    ``auto``는 힌트를 붙여 전사하고, 결과가 힌트 단어로 뒤덮인 경우(힌트가
     문장을 잠식) 힌트 없이 한 번 더 돌린다. 힌트가 잘 맞으면 두 번 돌지 않는다.
+
+    그 뒤에도 반복 혈상이 남아 있으면 ``strict`` 모드로 한 번 더 전사한다 —
+    힌트를 빼고 반복·무음 임계값을 엄하게 둔 호출이다(실사용 대원).
     """
     from .hintpolicy import hint_dominated, normalize_policy, pick
 
     policy = normalize_policy(settings.hint_policy)
     hint = hint_text(settings)
     if policy == "off" or not hint:
-        return transcribe_words(engine, chunk_path, language, "")
+        words, result = transcribe_words(engine, chunk_path, language, "")
+    else:
+        words, result = _transcribe_with_hint_policy(engine, chunk_path, language, hint, hints, policy)
+    if result is None or getattr(result, "text", "") == "":
+        return words, result
+
+    limit = getattr(settings, "repeat_retry_ratio", 0.5)
+    if limit <= 0 or not looks_hallucinated(result.text, threshold=limit):
+        return words, result
+
+    # 반복 혈상 — 설정을 바꿔 다시 전사하고 나은 쪽을 쓴다.
+    retry_words, retry = _retry_strict(engine, chunk_path, language)
+    if retry is None:
+        return words, result
+    if looks_hallucinated(retry.text, threshold=limit):
+        # 다시 돌려도 반복이 남으면 두 번 중 짧고 깨끗한 쪽을 쓴다.
+        return (retry_words, retry) if len(retry.text) < len(result.text) else (words, result)
+    log.info(
+        "repeat retry recovered",
+        extra={"event": "repeat_retry", "before": len(result.text), "after": len(retry.text)},
+    )
+    return retry_words, retry
+
+
+def _transcribe_with_hint_policy(
+    engine, chunk_path, language, hint: str, hints: list[str], policy: str
+) -> tuple[list[dict] | None, object]:
+    """힌트를 붙여 전사하고, ``auto``면 힌트 지배 여부로 한 번 더 판단한다."""
+    from .hintpolicy import hint_dominated, pick
 
     hinted_words, hinted = transcribe_words(engine, chunk_path, language, hint)
     if policy != "auto" or hinted is None or not hint_dominated(hinted.text, hints):
         return hinted_words, hinted
 
-    # 힌트가 문장을 어휘 목록으로 바꿔 버렸다 — 힌트 없이 다시 전사해 나은 쪽을 쓴다.
     plain_words, plain = transcribe_words(engine, chunk_path, language, "")
     if plain is None:
         return hinted_words, hinted
@@ -174,6 +205,25 @@ def _transcribe_with_policy(
     if chosen_hint == "" and chosen_text == plain.text:
         return plain_words, plain
     return hinted_words, hinted
+
+
+def _retry_strict(engine, chunk_path, language) -> tuple[list[dict] | None, object]:
+    """반복 혈상 구간을 엄한 설정으로 다시 전사한다(엔진이 지원할 때만)."""
+    from .words import Word
+
+    transcribe = getattr(engine, "transcribe_chunk", None)
+    if transcribe is None:
+        return None, None
+    try:
+        retry = transcribe(chunk_path, language=language, hint="", strict=True)
+    except TypeError:
+        # strict 인자를 모르는 다른 엔진 — 다시 돌리지 않는다.
+        return None, None
+    except Exception as exc:  # 재시도 실패가 전사 전체를 망치지 않는다
+        log.warning("repeat retry failed", extra={"event": "repeat_retry_failed", "error": str(exc)})
+        return None, None
+    words = [w.as_dict() if isinstance(w, Word) else dict(w) for w in (retry.words or [])]
+    return (words if retry.words_supported else None), retry
 
 
 def _finish_speakers(
@@ -342,16 +392,21 @@ def _keep_for_editor(store: JobStore, settings: Settings, job_id: str, audio: Pa
 
 
 def clean_transcript(text: str, settings: Settings) -> str:
-    """어휘 힌트를 쓴 경우 힌트에서 끼어든 토큰을 걷어낸다(Issue #8 AC-3).
+    """전사문에서 힌트 누수와 반복 혈상을 걷어낸다.
 
-    힌트를 쓰지 않는 설정이면 그대로 둔다 — 원문을 건드리지 않는다.
+    (1) 어휘 힌트에서 끼어든 토큰(Issue #8 AC-3) — 힌트를 쓰지 않는 설정이면
+    건드리지 않는다. (2) 반복 혈상("Cloud Cloud Cloud…")은 설정과 무관하게
+    걷어낸다. 문장을 지어내거나 다시 쓰지 않고, 되풀이만 하나로 줄인다.
     """
     from .hints import parse_hints, strip_leaked_hint
 
+    # 반복을 먼저 접는다 — 힌트를 먼저 지우면 "Microsoft Teams, Microsoft Teams,
+    # …"가 문장 경계마다 끊겨 반복 고리가 깨지고 어중간한 꼬리가 남는다.
+    cleaned, _ = clean_repeats(text)
     hints = parse_hints(settings.language_hints)
-    if not hints:
-        return text
-    return strip_leaked_hint(text, hints)
+    if hints:
+        cleaned = strip_leaked_hint(cleaned, hints)
+    return cleaned
 
 
 def run_job_async(
