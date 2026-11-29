@@ -35,14 +35,28 @@ def _tokens(text: str) -> list[str]:
 
 
 def hint_dominated(text: str, hints: list[str]) -> bool:
-    """결과가 힌트 단어 위주로 뒤덮였는지(힌트가 해를 끼친 경우) 판단한다."""
+    """결과가 힌트 단어 위주로 뒤덮였는지(힌트가 해를 끼친 경우) 판단한다.
+
+    여러 단어짜리 힌트("Microsoft Teams")는 하나의 문구로 보고, 그 문구가
+    나오면 등장 단어 수만큼 히트로 센다 — 토큰 하나만 비교하면 "Microsoft"와
+    "Teams"가 따로 놀아 다단어 힌트를 하나도 못 잡는다(실제 발생).
+    """
     if not hints:
         return False
     tokens = [t for t in _tokens(text) if t]
     if len(tokens) < MIN_TOKENS:
         return False
-    lowered = {h.lower() for h in hints}
-    hit = sum(1 for t in tokens if t.lower() in lowered)
+
+    lowered = text.lower()
+    # 긴 힌트부터 지워 나가며 겹쳐 세지 않게 한다("Teams" ⊂ "Microsoft Teams").
+    ordered = sorted({h.lower() for h in hints}, key=len, reverse=True)
+    remaining = lowered
+    hit = 0
+    for hint in ordered:
+        count = remaining.count(hint)
+        if count:
+            hit += count * len(hint.split())
+            remaining = remaining.replace(hint, " ")
     return hit / len(tokens) > DOMINATED_RATIO
 
 
@@ -50,11 +64,22 @@ def pick(candidates: list[tuple[str | None, str]], hints: list[str]) -> tuple[st
     """힌트 사용 여부가 다른 후보들 중 나은 것을 고른다.
 
     ``candidates``는 ``(hint, text)`` 목록이고 순서는 시도 순서다. 힌트에 끌린
-    후보는 버리고, 남은 것 중 가장 긴 텍스트를 쓴다(정보가 더 많은 쪽).
+    후보는 버리고, 남은 것 중 가장 긴 텍스트를 쓴다(정보가 더 많은 쪽). 다만
+    **반복 혈상이 심한 후보는 길어도 버린다** — 깨진 쪽이 더 길어서 골라지면
+    정리가 아무 의미가 없다(실제 발생).
     """
-    good = [(h, t) for h, t in candidates if not hint_dominated(t, hints)]
-    pool = good or candidates
-    return max(pool, key=lambda pair: len(pair[1] or ""))
+    from .repeats import looks_hallucinated
+
+    usable = [
+        (h, t)
+        for h, t in candidates
+        if t and not hint_dominated(t, hints) and not looks_hallucinated(t)
+    ]
+    if usable:
+        return max(usable, key=lambda pair: len(pair[1]))
+    # 다 못 쓰는 후보면 힌트에 끌리지 않은 것 → 반복이 적은 것 → 긴 것 순으로.
+    pool = [(h, t) for h, t in candidates if t] or candidates
+    return max(pool, key=lambda pair: (not hint_dominated(pair[1], hints), len(pair[1])))
 
 
 def final_text(text: str, hints: list[str]) -> str:

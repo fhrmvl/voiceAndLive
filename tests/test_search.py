@@ -294,6 +294,49 @@ def test_api_library_page_loads(client):
     assert "<mark>" in page.text  # 하이라이트 코드가 화면에 있다
 
 
+def test_api_recordings_page_with_offset(client):
+    """보관함 페이징: 51번째 기록도 offset으로 받을 수 있다(Issue #19)."""
+    from voicetotext.search import open_index
+
+    index = open_index(client.settings)
+    for number in range(60):
+        index.index_recording(
+            f"rec{number:03d}",
+            f"회의-{number:03d}.wav",
+            created_at=1_700_000_000 + number,
+            segments=[{"start": 0, "end": 1, "speaker": "", "text": "예산"}],
+        )
+    first = client.get("/recordings", params={"limit": 50}).json()
+    second = client.get("/recordings", params={"limit": 50, "offset": 50}).json()
+    assert first["total"] == 60
+    assert len(first["items"]) == 50
+    assert len(second["items"]) == 10
+    assert {i["id"] for i in first["items"]} & {i["id"] for i in second["items"]} == set()
+
+
+def test_library_page_asks_for_more(client):
+    """화면이 첫 50건에서 끊기지 않고 "더 보기"로 이어 받는다(Issue #19)."""
+    page = client.get("/library").text
+    assert "offset=" in page
+    assert "id=\"more\"" in page
+    assert "더 보기" in page
+
+
+def test_library_row_survives_narrow_screen(client):
+    """휴대폰 폭에서 파일 이름이 폭 0으로 찌그러지지 않는다(Issue #18).
+
+    실제 증상: 192.168.45.18:8000/library 를 휴대폰으로 열었을 때 날짜·길이만
+    남고 누를 수 있는 파일 이름이 사라졌다(2026-11-29 스크린샷). ``.name``이
+    ``flex: 1`` + ``overflow: hidden``인데 ``.meta``가 ``nowrap``이라 이름만
+    0폭까지 줄었다 — ``flex-wrap``과 ``min-width``, 좁은 화면 규칙으로 막는다.
+    """
+    page = client.get("/library").text
+    assert "flex-wrap: wrap" in page
+    assert "min-width: 0" in page
+    assert "@media (max-width: 520px)" in page
+    assert "white-space: nowrap" in page  # "찾기"가 "찾/기"로 쪼개지지 않는다
+
+
 def test_api_limit_is_clamped(client, done_job):
     body = client.get("/recordings", params={"limit": 1000}).json()
     assert len(body["items"]) == 1
