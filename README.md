@@ -52,6 +52,8 @@ curl http://127.0.0.1:8000/jobs/<id>/transcript
 | `GET` | `/editor/{id}` | 브라우저 편집 화면 |
 | `POST` | `/jobs/{id}/summarize` | 로컬 모델로 요약 (요약·주제·결정·할 일·감정) |
 | `GET` | `/jobs/{id}/summary` | 이미 만든 요약 다시 보기 |
+| `POST` | `/jobs/{id}/ask` | 기록 하나에 자연어로 질문 (`{"question": "…"}`) — 답 + 근거 문장 |
+| `POST` | `/ask` | 보관함 전체(또는 `recording`으로 지정한 기록)에 질문 |
 | `GET` | `/recordings` | 보관함 — 전사 기록 목록(최신순) |
 | `GET` | `/recordings/{id}` | 기록 하나의 메타정보 |
 | `DELETE` | `/recordings/{id}` | 기록 삭제 (목록·검색에서도 사라짐) |
@@ -327,6 +329,52 @@ curl http://127.0.0.1:8000/jobs/<id>/summary     # 이미 만든 요약
 - 처리가 전사 길이의 2배를 넘었는지 `within_budget`으로 알려 준다.
 - 상세 검증: `docs/verification-issue-13.md`.
 
+## 질문 — 전사 기록에 묻기
+
+요약은 회의 전체를 5문장으로 줄이지만, "예산은 얼마로 정했지?" 같은 개별 질문에는 답하지
+못한다. 검색은 문장을 찾아 주지만 그 문장을 읽고 판단하는 일은 사람 몫이었다. 질문 API는
+**검색으로 근거를 먼저 고른 뒤 그 근거만** 로컬 소형 모델에 준다(전사문 전체를 넣지 않는다).
+
+```bash
+curl -X POST http://127.0.0.1:8000/jobs/<id>/ask \
+  -H 'content-type: application/json' -d '{"question": "김 대리는 언제까지 뭘 해야 해?"}'
+curl -X POST http://127.0.0.1:8000/ask \
+  -H 'content-type: application/json' -d '{"question": "예산 증액률은?"}'   # 보관함 전체
+```
+
+```json
+{
+  "question": "김 대리는 언제까지 뭘 해야 해?",
+  "answer": "김 대리는 다음 주 금요일까지 보고서를 제출해 주세요.",
+  "status": "answered",
+  "evidence": [
+    {"recording_id": "550911d4…", "filename": "예산회의.wav", "index": 4,
+     "start": 31.5, "end": 38.0, "speaker": "화자1", "speaker_name": "박 팀장",
+     "text": "김 대리님이 다음 주 금요일까지 보고서를 제출해 주세요.", "highlights": []}
+  ],
+  "unsupported": [],
+  "model": "qwen2.5:1.5b-instruct", "backend": "ollama", "model_called": true,
+  "notes": []
+}
+```
+
+- **검색이 먼저다.** 질문에서 핵심 낱말을 뽑아 #12 색인으로 근거 세그먼트를 고른다. 한국어는
+  조사·어미를 떼고 앞 두 음절을 찾으므로 `예산은`으로 질문해도 `예산을`·`예산`을 찾는다.
+- **근거가 없으면 모델을 부르지 않는다.** `status: "not_found"`, `model_called: false`,
+  `evidence: []`로 답한다. 부르면 그럴듯한 추측이 나오고, 사용자는 그것이 회의에 없던 말인지
+  알 수 없다.
+- **근거 밖 내용 표시.** 답에 나온 숫자·영문 이름·인용부호 안의 말이 근거 문장에 없으면
+  `unsupported`에 넣고 `notes`로 알린다. #13의 인용 검사를 그대로 쓴다(`10%`·`10퍼센트`는 같은 값).
+- 모델이 스스로 "근거에서 찾지 못했습니다"라고 답하면 `status`가 `not_found`로 내려간다 —
+  근거는 있었지만 답은 없었다는 뜻이다(`model_called: true`).
+- `evidence`의 시각·화자는 **편집한 문장**(#10) 기준이다. 기록 id를 주면 그 기록의 편집본에서,
+  `/ask`는 색인에서 고른다.
+- 답변 모델은 요약과 같은 로컬 경로다(`VT_SUMMARIZER`). `VT_ASK_MODEL`로 모델만 바꿀 수 있다.
+  모델이 꺼져 있거나 주소가 로컬이 아니면 **아무것도 보내지 않고** `503` — 사유를 함께 준다.
+  `not_found`(근거 없음)는 모델 서버가 꺼져 있어도 같은 응답이다.
+- `limit`(기본 `VT_ASK_EVIDENCE_LIMIT`=5, 최대 12)으로 근거 문장 수를 바꾼다.
+- 상세 검증: `docs/verification-issue-17.md`.
+
 ## 노트 연동·공유 (Obsidian·Notion)
 
 전사 결과를 노트 도구가 바로 읽는 형식으로 내보내고, 동료에게 읽기 전용 링크로 보낸다.
@@ -457,6 +505,8 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 | `VT_SUMMARIZE_LLAMACPP_URL` | `http://127.0.0.1:8080` | llama.cpp 주소(로컬만) |
 | `VT_SUMMARIZE_CHUNK_CHARS` | `2500` | 나눠 요약하는 글자 수 |
 | `VT_SUMMARIZE_TIMEOUT` | `300` | 모델 응답 제한(초) |
+| `VT_ASK_MODEL` | (요약 모델) | 질문 답변에 쓸 로컬 모델 이름(비우면 `VT_SUMMARIZE_MODEL`) |
+| `VT_ASK_EVIDENCE_LIMIT` | `5` | 질문 한 번에 모델에 주는 근거 문장 수(최대 12) |
 | `VT_NOTE_DIR` | `VT_DATA_DIR/notes` | Obsidian vault·Notion 가져오기 폴더 |
 | `VT_WEBHOOK_URL` | (없음) | 웹훅을 받을 주소(비우면 웹훅 연동 꺼짐) |
 | `VT_WEBHOOK_TIMEOUT` | `5` | 웹훅 응답 제한(초) |
@@ -475,7 +525,7 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 `docs/verification-issue-6.md`(화자 구분), `docs/verification-issue-11.md`(내보내기),
 `docs/verification-issue-9.md`(번역), `docs/verification-issue-10.md`(편집기),
 `docs/verification-issue-12.md`(검색·보관함), `docs/verification-issue-13.md`(요약),
-`docs/verification-issue-14.md`(노트 연동·공유),
+`docs/verification-issue-14.md`(노트 연동·공유), `docs/verification-issue-17.md`(질문),
 `docs/verification-quality-2026-11-29.md`(반복 환각·힌트 누수·보관함 오염)에 결과를 남겼다.
 편집기는 실제 Chromium으로 화면까지 확인한다(파형 픽셀 검사, 클릭 → 재생 위치, 되돌리기).
 
@@ -483,4 +533,4 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 
 이 단계는 파일 전사(#4), 실시간 마이크(#5), 엔진·장치 선택(#15), 단어 타임스탬프(#7),
 다국어·언어 자동 검출(#8), 화자 구분(#6), 내보내기(#11), 번역(#9), 편집기(#10),
-검색·보관함(#12), 요약(#13), 노트 연동·공유(#14)를 다룬다.
+검색·보관함(#12), 요약(#13), 노트 연동·공유(#14), 전사 기록에 질문하기(#17)를 다룬다.
