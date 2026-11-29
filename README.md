@@ -6,6 +6,38 @@
 **처음 쓰는 사람은 [사용 안내서](docs/guide.md)부터** 보세요(설치→첫 전사→기능별 사용법→문제해결).
 이 문서는 API·환경변수 레퍼런스다.
 
+## 한 문장으로
+
+마이크·음성 파일을 이 컴퓨터 안에서 전사하고, 그 결과에 **말/글로 질문해** 근거를 붙여 답까지
+주는 로컬 음성전사 도구. 오디오는 이 컴퓨터 밖으로 나가지 않는다.
+
+## 주요 기능
+
+| 기능 | 사용 방법 | 메모 |
+|---|---|---|
+| 파일 전사 | `POST /jobs` (업로드) | 진행률·분할·언어 지정, 결과 JSON·텍스트·SRT |
+| 실시간 전사 | `WS /stream` | 침묵으로 발화 끊기, `final`/`interim` 프레임, 연결 끊겨도 이어줌 |
+| 전사 기록 질문 | `POST /jobs/{id}/ask` | 근거 문장만 로컬 LLM에, 근거 없으면 `not_found` (#17) |
+| **회의 중 실시간 질문** | `/stream` 에 `ask` | 토큰이 오자마자 스트리밍, 전사 계속됨 (#23) |
+| 검색·보관함 | `POST /ask` · `GET /` | 보관함에서 전사문 검색 |
+| 요약·할 일 | `POST /jobs/{id}/summarize` | 로컬 LLM, 외부로 안 남 |
+| 노트 연동·공유 | `POST /jobs/{id}/notes` · `share` | Markdown 노트로, 읽기 전용 공유 링크 |
+
+모두 로컬 무료: faster-whisper(CPU/Metal) + Ollama 소형 모델. 유료 API·클라우드 전송 없음.
+
+## 30초 시작
+
+```bash
+brew install ffmpeg                          # 한 번만
+python3.11 -m venv .venv && .venv/bin/pip install -e '.[whisper,vad,dev]'
+.venv/bin/uvicorn voicetotext.main:app --host 127.0.0.1 --port 8000
+# 브라우저 http://127.0.0.1:8000/ → 파일을 올려 전사
+# (질문·요약은 Ollama 가 필요: ollama serve + qwen2.5:1.5b-instruct)
+```
+
+웹 화면이 있으면(기본) 브라우저에서 전사·검색·질문까지 할 수 있습니다. API를 직접 쓸 때는
+아래 레퍼런스를, 문제가 생기면 [안내서 9장](docs/guide.md)을 보세요.
+
 ## 요구 사항
 
 - Python 3.11
@@ -557,7 +589,8 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 `docs/verification-issue-14.md`(노트 연동·공유), `docs/verification-issue-17.md`(질문),
 `docs/verification-quality-2026-11-29.md`(반복 환각·힌트 누수·보관함 오염),
 `docs/verification-issue-22.md`(실시간 전사 서버 멈춤),
-`docs/verification-issue-23.md`(회의 중 실시간 질문)에 결과를 남겼다.
+`docs/verification-issue-23.md`(회의 중 실시간 질문),
+`docs/research-realtime-llm-2026-11-29.md`(실시간 LLM 대화 구현 조사)에 결과를 남겼다.
 편집기는 실제 Chromium으로 화면까지 확인한다(파형 픽셀 검사, 클릭 → 재생 위치, 되돌리기).
 
 ## 범위
