@@ -90,17 +90,45 @@ curl http://127.0.0.1:8000/jobs/<id>/transcript
 ### 코드 스위칭 표기 유지
 
 Whisper는 한국어 문장 속 영어 단어를 한글 음차로 바꾸는 일이 잦다(`zoom` → `중`). 어휘 힌트
-(`hotwords`)를 넣으면 원 표기가 살아나지만, 한국어만 이어지는 발화에서는 결과가 어휘 목록으로
-변질될 수 있다. 그래서 기본 정책(`auto`)은 **힌트를 붙여 전사하고, 결과가 힌트 단어로 뒤덮였을
-때만 힌트 없이 한 번 더** 돌려 나은 쪽을 쓴다. 힌트가 잘 맞으면 두 번 돌지 않는다.
+(`hotwords`)를 넣으면 원 표기가 살아나지만, **기본값은 꺼져 있다**. 실사용에서 기본 힌트 목록이
+통째로 전사문에 새어 나왔다 — 21분 통화에서 `Microsoft Teams` 308회, `Google Meet` 293회.
+같은 구간을 힌트 없이 돌리면 0회이고 고유 단어 비율도 올랐다(0.65 → 0.72).
+
+영어 제품명이 실제로 자주 나오는 회의라면 직접 켠다.
 
 | `VT_HINT_POLICY` | 동작 |
 |---|---|
-| `auto`(기본) | 힌트 사용, 잠식 시에만 재전사 |
+| `off`(기본값 — 힌트 목록이 비어 있으면 자동으로 끔) | 힌트 사용 안 함 |
+| `auto` | 힌트 사용, 결과가 힌트로 뒤덮이면 힌트 없이 한 번 더 돌려 나은 쪽 |
 | `always` | 항상 힌트 사용 |
-| `off` | 힌트 사용 안 함 |
 
-힌트 목록은 `VT_LANGUAGE_HINTS="Zoom,Slack,GitHub"`로 바꾸거나 더한다(`,` 구분, `-`면 끔).
+힌트 목록은 `VT_LANGUAGE_HINTS="Zoom,Slack,GitHub"`로 준다(`,` 구분, `none`·`-`면 끔).
+여러 단어로 된 힌트(`Microsoft Teams`)도 한 덩어리로 센다 — 예전에는 낱말 단위로만 비교해
+힌트가 문장을 뒤덮어도 알아채지 못했다.
+
+## 반복 환각 되살리기
+
+작은 모델은 조용하거나 잡음이 많은 구간에서 **같은 말을 수백 번** 되풀이한다. 실제로 21분 통화의
+186개 세그먼트 중 42개(22%)가 `"Cloud Cloud Cloud …"`(445회), `"Microsoft Teams, …"`(308회)였다.
+
+세 겹으로 막는다.
+
+1. **디코딩** — `beam_size`(기본 5, 예전 1)와 `condition_on_previous_text=False`(예전 `True`).
+   앞 구간 문맥이 반복을 다음 구간으로 번지게 하던 것을 끊는다.
+2. **구간 재시도** — 전사 결과가 반복 혈상이면 힌트 없이 엄한 임계값(`compression_ratio`
+   `no_speech`)으로 한 번 더 돌려 나은 쪽을 쓴다(`VT_REPEAT_RETRY_RATIO`, `0`이면 끔).
+3. **문장 정리** — 그래도 남은 고리는 `clean_repeats`가 하나로 접는다(문장을 새로 쓰지 않는다).
+
+실측(같은 300초 구간): 고유 단어 비율 0.65 → 0.72, 힌트 누수 0회.
+
+| 변수 | 기본값 | 설명 |
+|---|---|---|
+| `VT_BEAM_SIZE` | `5` | 탐색 폭(1이면 빠르지만 반복에 취약) |
+| `VT_CONDITION_ON_PREVIOUS_TEXT` | `0` | 앞 구간 문맥을 이어받지 않는다 |
+| `VT_COMPRESSION_RATIO_THRESHOLD` | `2.4` | 이보다 압축률이 나쁘면 반복으로 본다 |
+| `VT_NO_SPEECH_THRESHOLD` | `0.6` | 이보다 무음 가능성이 높으면 건너뛴다 |
+| `VT_REPEAT_RETRY_RATIO` | `0.5` | 반복 혈상 판정 기준(고유율), `0`이면 재시도 끔 |
+| `VT_STRIP_REPEATS` | `1` | 문장 정리 단계를 쓸지 |
 
 ## 화자 구분
 
@@ -390,8 +418,12 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 | `VT_VAD` | `silero` | `silero` 또는 `energy`(의존성 없음) |
 | `VT_STREAM_SILENCE_MS` | `1000` | 이만큼 조용하면 발화를 확정한다 |
 | `VT_LANGUAGE_THRESHOLD` | `0.5` | 검출 신뢰도가 이보다 낮으면 `low_confidence` |
-| `VT_LANGUAGE_HINTS` | (내장 목록) | 코드 스위칭용 어휘 힌트(`,` 구분, `-`면 끔) |
+| `VT_LANGUAGE_HINTS` | `none`(끔) | 코드 스위칭용 어휘 힌트(`,` 구분, `none`·`-`면 끔) |
 | `VT_HINT_POLICY` | `auto` | `auto`·`always`·`off` |
+| `VT_BEAM_SIZE` | `5` | 디코딩 탐색 폭 |
+| `VT_CONDITION_ON_PREVIOUS_TEXT` | `0` | `0`이면 반복 번짐을 끊는다 |
+| `VT_REPEAT_RETRY_RATIO` | `0.5` | 반복 환각 재시도 기준(0이면 끔) |
+| `VT_STRIP_REPEATS` | `1` | 문장 반복 정리 |
 | `VT_DIARIZATION` | `embedding` | `embedding`(토큰 불필요)·`pyannote`(무료 HF 토큰) |
 | `VT_HF_TOKEN` | (없음) | pyannote 경로에만 필요. 비우면 자동으로 embedding |
 | `VT_MAX_SPEAKERS` | `8` | 자동 추정 상한 |
@@ -419,7 +451,8 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 `docs/verification-issue-6.md`(화자 구분), `docs/verification-issue-11.md`(내보내기),
 `docs/verification-issue-9.md`(번역), `docs/verification-issue-10.md`(편집기),
 `docs/verification-issue-12.md`(검색·보관함), `docs/verification-issue-13.md`(요약),
-`docs/verification-issue-14.md`(노트 연동·공유)에 결과를 남겼다.
+`docs/verification-issue-14.md`(노트 연동·공유),
+`docs/verification-quality-2026-11-29.md`(반복 환각·힌트 누수·보관함 오염)에 결과를 남겼다.
 편집기는 실제 Chromium으로 화면까지 확인한다(파형 픽셀 검사, 클릭 → 재생 위치, 되돌리기).
 
 ## 범위
