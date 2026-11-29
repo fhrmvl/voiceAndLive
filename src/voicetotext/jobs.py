@@ -135,24 +135,49 @@ class JobStore:
         shutil.rmtree(Path(self._settings.work_dir) / job_id, ignore_errors=True)
 
 
-def hint_text(settings: Settings) -> str | None:
-    """설정에서 어휘 힌트 문자열을 만든다(Issue #8 AC-3)."""
-    from .hints import build_hint, parse_hints
-    from .hintpolicy import normalize_policy
+def _hotword_file(settings: Settings):
+    from .hotwords import default_path
 
-    if normalize_policy(settings.hint_policy) == "off":
-        return None
-    return build_hint(parse_hints(settings.language_hints))
+    return default_path(settings)
 
 
-def _hints(settings: Settings) -> list[str]:
-    """``auto``·``always`` 정책에서 쓸 어휘 목록(힌트가 꺼져 있으면 빈 목록)."""
+def _user_hotwords(settings: Settings) -> list[str]:
+    """사용자가 등록한 고유명사 사전. 파일이 없거나 못 읽으면 빈 목록."""
+    from .hotwords import get_hotwords
+
+    try:
+        return get_hotwords(_hotword_file(settings))
+    except Exception:  # 사전 읽기 실패가 전사를 멈추게 하지 않는다
+        return []
+
+
+def _merged_hints(settings: Settings) -> list[str]:
+    """전사에 쓸 어휘 힌트: 설정 힌트(정책 기준) + 고유명사 사전(Issue #21).
+
+    사전은 사용자가 직접 등록한 것이므로 힌트 정책 ``off``여도 쓴다 — 정책은
+    기본·설정 힌트의 자동 사용만 다룬다. 힌트 없이 다시 전사하는 판정
+    (``auto`` 정책)과 누수 검사는 합친 전체 목록을 대상으로 한다.
+    """
     from .hints import parse_hints
     from .hintpolicy import normalize_policy
 
-    if normalize_policy(settings.hint_policy) == "off":
-        return []
-    return parse_hints(settings.language_hints)
+    configured = (
+        [] if normalize_policy(settings.hint_policy) == "off" else parse_hints(settings.language_hints)
+    )
+    seen = {hint.lower() for hint in configured}
+    return configured + [word for word in _user_hotwords(settings) if word.lower() not in seen]
+
+
+def hint_text(settings: Settings) -> str | None:
+    """어휘 힌트 문자열을 만든다(Issue #8 AC-3, #21 — 사전 포함)."""
+    from .hints import build_hint
+
+    return build_hint(_merged_hints(settings))
+
+
+def _hints(settings: Settings) -> list[str]:
+    """``auto``·``always`` 정책에서 쓸 어휘 목록(사전 포함)."""
+    return _merged_hints(settings)
 
 
 def _transcribe_with_policy(
@@ -166,12 +191,16 @@ def _transcribe_with_policy(
     그 뒤에도 반복 혈상이 남아 있으면 ``strict`` 모드로 한 번 더 전사한다 —
     힌트를 빼고 반복·무음 임계값을 엄하게 둔 호출이다(실사용 대원).
     """
-    from .hintpolicy import hint_dominated, normalize_policy, pick
+    from .hintpolicy import normalize_policy
 
     policy = normalize_policy(settings.hint_policy)
     hint = hint_text(settings)
-    if policy == "off" or not hint:
+    if not hint:
         words, result = transcribe_words(engine, chunk_path, language, "")
+    elif policy == "off":
+        # ``off``는 기본·설정 힌트의 자동 사용을 끄는 것이다. 사용자가 직접
+        # 등록한 고유명사(Issue #21)는 그대로 쓰되, 재전사 판단은 안 한다.
+        words, result = transcribe_words(engine, chunk_path, language, hint)
     else:
         words, result = _transcribe_with_hint_policy(engine, chunk_path, language, hint, hints, policy)
     if result is None or getattr(result, "text", "") == "":
@@ -201,8 +230,12 @@ def _transcribe_with_hint_policy(
     """힌트를 붙여 전사하고, ``auto``면 힌트 지배 여부로 한 번 더 판단한다."""
     from .hintpolicy import hint_dominated, pick
 
+    from .hintpolicy import hint_echo
+
     hinted_words, hinted = transcribe_words(engine, chunk_path, language, hint)
-    if policy != "auto" or hinted is None or not hint_dominated(hinted.text, hints):
+    if policy != "auto" or hinted is None:
+        return hinted_words, hinted
+    if not (hint_dominated(hinted.text, hints) or hint_echo(hinted.text, hints)):
         return hinted_words, hinted
 
     plain_words, plain = transcribe_words(engine, chunk_path, language, "")
@@ -439,18 +472,21 @@ def _keep_for_editor(store: JobStore, settings: Settings, job_id: str, audio: Pa
 def clean_transcript(text: str, settings: Settings) -> str:
     """전사문에서 힌트 누수와 반복 혈상을 걷어낸다.
 
-    (1) 어휘 힌트에서 끼어든 토큰(Issue #8 AC-3) — 힌트를 쓰지 않는 설정이면
-    건드리지 않는다. (2) 반복 혈상("Cloud Cloud Cloud…")은 설정과 무관하게
-    걷어낸다. 문장을 지어내거나 다시 쓰지 않고, 되풀이만 하나로 줄인다.
+    (1) 어휘 힌트에서 끼어든 토큰(Issue #8 AC-3, #21 — 고유명사 사전 포함)
+    — 힌트를 쓰지 않는 설정이면 건드리지 않는다. (2) 반복 혈상("Cloud Cloud
+    Cloud…")은 설정과 무관하게 걷어낸다. 문장을 지어내거나 다시 쓰지 않고,
+    되풀이만 하나로 줄인다.
     """
-    from .hints import parse_hints, strip_leaked_hint
+    from .hints import strip_leaked_hint
+    from .hintpolicy import strip_hint_echo
 
     # 반복을 먼저 접는다 — 힌트를 먼저 지우면 "Microsoft Teams, Microsoft Teams,
     # …"가 문장 경계마다 끊겨 반복 고리가 깨지고 어중간한 꼬리가 남는다.
     cleaned, _ = clean_repeats(text)
-    hints = parse_hints(settings.language_hints)
+    hints = _merged_hints(settings)
     if hints:
         cleaned = strip_leaked_hint(cleaned, hints)
+        cleaned = strip_hint_echo(cleaned, hints)
     return cleaned
 
 

@@ -22,6 +22,10 @@ import numpy as np
 
 SAMPLE_RATE = 16_000
 MIN_TURN_SECONDS = 0.25
+# 이보다 짧은 발화 조각은 단독으로 군집화하지 않는다. 임베딩이 짧을수록 노이즈가
+# 커져 같은 사람이 옆 문장에 이어 말하는데도 다른 라벨이 붙는다(Issue #20) —
+# 군집화 전에 같은 화자로 보이는 이웃과 합친다.
+MERGE_BELOW_SECONDS = 1.0
 # 자동 추정에서 시도할 최대 화자 수(그 이상은 회의보다 방송에 가깝다).
 MAX_SPEAKERS = 8
 # 임베딩 경로에서 한 구간이 이보다 길면 나눠서 뽑는다(임베딩이 흐려지는 것을 막는다).
@@ -52,10 +56,14 @@ class SpeakerTurn:
         }
 
 
-def label_names(count: int, prefix: str = "화자") -> list[str]:
+def label_names(count: int, prefix: str | None = None) -> list[str]:
     """기본 라벨 — 등장 순서대로 화자1, 화자2, …"""
+    prefix = prefix or _SPEAKER_PREFIX
     return [f"{prefix}{index}" for index in range(1, count + 1)]
 
+
+# 기본 화자 라벨 접두사 — label_names와 _relabel이 함께 쓴다.
+_SPEAKER_PREFIX = "화자"
 
 # ---------------------------------------------------------------- 오디오 읽기
 
@@ -247,6 +255,52 @@ class DiarizationResult:
         }
 
 
+def _relabel(turns: list[SpeakerTurn]) -> list[SpeakerTurn]:
+    """화자 이름을 *최종* 순서대로 다시 매긴다(화자1이 가장 먼저 말한 사람)."""
+    order: dict[str, str] = {}
+    for turn in turns:
+        if turn.speaker not in order:
+            order[turn.speaker] = f"{_SPEAKER_PREFIX}{len(order) + 1}"
+    return [SpeakerTurn(t.start, t.end, order[t.speaker]) for t in turns]
+
+
+def _nearest_long_speaker(turns: list[SpeakerTurn], index: int, step: int) -> str | None:
+    """``index``에서 ``step`` 방향으로 긴 턴(≥ MERGE_BELOW_SECONDS)을 찾는다.
+
+    짧은 턴은 건너뜀 — "긴" 턴은 짧은 턴보다 임베딩이 선명하니 화자 판정 기준이
+    된다. 찾지 못하면 ``None``.
+    """
+    j = index + step
+    while 0 <= j < len(turns):
+        if turns[j].end - turns[j].start >= MERGE_BELOW_SECONDS:
+            return turns[j].speaker
+        j += step
+    return None
+
+
+def smooth_turns(turns: list[SpeakerTurn]) -> list[SpeakerTurn]:
+    """짧은 턴이 이웃 긴 턴과 화자를 뒤바꾸면 이웃 다수로 고친다(Issue #20).
+
+    짧은 발화(0.2~0.6초)는 임베딩이 노이즈에 가까워 군집화에서 옆 턴과 다른
+    화자로 흔들린다 — 같은 사람이 이어 말하는데도 문장마다 라벨이 뒤바뀌는
+    주된 원인이다. 그래서 짧은 턴을 *인근 긴 턴* 기준으로 다수결한다:
+
+    - 앞·뒤에서 가장 가까운 긴 턴이 **같은 화자**면 그 화자로 바꾼다.
+    - 앞·뒤 긴 턴이 **다른 화자**면 바꾸지 않는다 — 짧은 턴이 진짜 전환일 수
+      있다(빠른 주고받음 "네." "아, 네.").
+    - 긴 턴은 건드리지 않는다. 그래서 화자 수는 절대 늘지 않는다.
+    """
+    turns = list(turns)
+    for index, turn in enumerate(turns):
+        if turn.end - turn.start >= MERGE_BELOW_SECONDS:
+            continue
+        left = _nearest_long_speaker(turns, index, -1)
+        right = _nearest_long_speaker(turns, index, +1)
+        if left is not None and left == right and left != turn.speaker:
+            turns[index] = SpeakerTurn(turn.start, turn.end, left)
+    return turns
+
+
 def diarize_embeddings(
     wav_path: Path,
     num_speakers: int | None = None,
@@ -266,26 +320,19 @@ def diarize_embeddings(
         )
 
     embedder = embedder or EcapaEmbedder()
-    vectors = []
-    for start, end in ranges:
-        clip = samples[int(start * SAMPLE_RATE) : int(end * SAMPLE_RATE)]
-        vectors.append(embedder.embed(clip))
-    matrix = np.vstack(vectors)
-
-    distance = _cosine_matrix(matrix)
+    vectors = [
+        embedder.embed(samples[int(start * SAMPLE_RATE) : int(end * SAMPLE_RATE)])
+        for start, end in ranges
+    ]
+    distance = _cosine_matrix(np.vstack(vectors))
     count = num_speakers or estimate_speakers(distance)
     labels = agglomerative(distance, count)
 
-    # 라벨을 등장 순서대로 다시 매긴다(화자1이 가장 먼저 말한 사람).
-    order: dict[int, int] = {}
-    for label in labels:
-        order.setdefault(label, len(order))
-    names = label_names(max(order.values()) + 1)
-    turns = [
-        SpeakerTurn(start, end, names[order[label]])
-        for (start, end), label in zip(ranges, labels)
-    ]
-    return DiarizationResult(turns, "embedding", len(order))
+    turns = [SpeakerTurn(start, end, str(label)) for (start, end), label in zip(ranges, labels)]
+    # 짧은 턴의 흔들림을 다수결로 고치고(이슈 #20), 최종 순서대로 이름을 매긴다.
+    turns = smooth_turns(turns)
+    turns = _relabel(turns)
+    return DiarizationResult(turns, "embedding", len({t.speaker for t in turns}))
 
 
 def diarize_pyannote(
