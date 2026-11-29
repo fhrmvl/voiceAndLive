@@ -74,6 +74,19 @@ class Settings:
     sample_rate: int = 16_000
     vad: str = field(default_factory=partial(_env, "VT_VAD", "silero"))
     stream_silence_ms: int = field(default_factory=partial(_int, "VT_STREAM_SILENCE_MS", 1000))
+    # 부분 전사가 매번 다시 전사하는 끝 구간 길이(초). 발화가 길어져도 비용이
+    # 창 길이에 머문다(Issue #22). 늘리면 문맥이 좋아지지만 느려진다.
+    stream_interim_window_seconds: float = field(
+        default_factory=partial(_float, "VT_STREAM_INTERIM_WINDOW_S", 3.0)
+    )
+    # 수신 큐 상한(0.1초 청크 개수). 소비가 밀리면 오래된 오디오를 버리고
+    # 그 사실을 클라이언트에 알린다(Issue #22 AC-4). 기본 100 = 10초분.
+    stream_queue_chunks: int = field(
+        default_factory=partial(_int, "VT_STREAM_QUEUE_CHUNKS", 100)
+    )
+    # 스트리밍에는 지연이 중요하므로 전사 모델 등급을 따로 고를 수 있다.
+    # 비우면 VT_MODEL_SIZE를 그대로 쓴다. 예: ``VT_STREAM_MODEL_SIZE=base``.
+    stream_model_size: str = field(default_factory=partial(_env, "VT_STREAM_MODEL_SIZE", ""))
     # 언어 자동 검출 신뢰도 임계값 — 이보다 낮으면 로그로 알린다(Issue #8).
     language_threshold: float = field(
         default_factory=partial(_float, "VT_LANGUAGE_THRESHOLD", 0.5)

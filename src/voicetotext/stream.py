@@ -148,6 +148,10 @@ class StreamTranscriber:
         self.vad = vad or build_vad(settings.vad)
         self._lock = threading.Lock()
         self._last_interim_at = 0.0
+        # 부분 전사 앞부분 캐시(Issue #22) — 발화가 길어져도 끝 구간만 다시 전사한다.
+        self._interim_lock = threading.Lock()
+        self._head_pieces: list[str] = []
+        self._head_len = 0
 
     def feed(self, pcm: bytes) -> list[Segment]:
         """오디오 청크를 넣고 이번에 확정된 세그먼트 목록을 돌려준다."""
@@ -155,25 +159,66 @@ class StreamTranscriber:
         with self._lock:
             for utterance in self.vad.feed(pcm):
                 finished.append(self._commit(utterance))
+                self._reset_interim_head()
         return finished
 
-    def interim(self, min_seconds: float = 0.4, interval: float = 0.5) -> str | None:
-        """말하는 중이면 지금까지의 오디오를 전사해 부분 전사문을 만든다(AC-1)."""
+    def _reset_interim_head(self) -> None:
+        """발화가 끝났으니 부분 전사 캐시를 비린다."""
+        self._head_len = 0
+        self._head_pieces = []
+
+    def interim(
+        self,
+        min_seconds: float = 0.4,
+        interval: float = 0.5,
+        window_seconds: float | None = None,
+    ) -> str | None:
+        """말하는 중이면 부분 전사문을 만든다(AC-1).
+
+        발화가 길어질 때 **쌓인 오디오 전체를 다시 전사하지 않는다**(Issue #22).
+        끝 ``window_seconds`` 구간만 매번 전사하고, 그보다 앞은 같은 크기 조각으로
+        한 번씩만 전사해 둔다. 그래서 한 번의 비용이 발화 길이가 아니라 창 길이에
+        비례한다(17초 발화에서 2.4초까지 늘던 것이 1초 안으로 들어온다).
+        """
         now = time.time()
+        window = int(
+            (window_seconds if window_seconds is not None else self.settings.stream_interim_window_seconds)
+            * SAMPLE_RATE
+        ) * 2
+        window = max(window, int(SAMPLE_RATE * 2))  # 최소 1초
         with self._lock:
             if now - self._last_interim_at < interval:
                 return None
             pcm = self.vad.pending()
             if not pcm or len(pcm) < int(min_seconds * SAMPLE_RATE) * 2:
                 return None
+            # 간격은 **전사가 끝난 시각**에서 잰다. 시작 시각으로 재면 전사가
+            # 간격보다 오래 걸릴 때 쉬지 않고 돌아 오디오보다 빨리 계산이 쌓인다.
             self._last_interim_at = now
-        text = self._transcribe(pcm)[0]
+        with self._interim_lock:
+            head_len = max(0, len(pcm) - window)
+            # 앞부분은 창 크기 조각으로 잘라 한 번씩만 전사한다.
+            # 한 번의 호출에서 전사는 **한 번만** 한다 — 조각과 꼬리를 같은 호출에서
+            # 둘 다 전사하면 그 호출이 두 배(실측 1.3초)로 늘어난다(Issue #22 AC-3).
+            moved = False
+            if self._head_len + window <= head_len:
+                piece = pcm[self._head_len : self._head_len + window]
+                self._head_pieces.append(self._transcribe(piece)[0])
+                self._head_len += window
+                moved = True
+            if moved:
+                text = " ".join(part for part in self._head_pieces if part).strip()
+            else:
+                tail_text = self._transcribe(pcm[self._head_len :])[0]
+                text = " ".join(part for part in (*self._head_pieces, tail_text) if part).strip()
         self.session.interim = text
+        self._last_interim_at = time.time()
         return text
 
     def flush(self) -> list[Segment]:
         """세션을 끝낼 때 남은 오디오를 확정한다."""
         with self._lock:
+            self._reset_interim_head()
             tail = self.vad.flush()
             if tail is None:
                 return []

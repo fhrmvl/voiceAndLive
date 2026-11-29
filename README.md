@@ -409,10 +409,17 @@ ws.onmessage = (e) => {
 - `{"type":"ready", session_id, segments, text}` — 세션 열림(재연결이면 이전 확정문 포함)
 - `{"type":"interim", text, session_text}` — 부분 전사문(0.5초 간격 제한)
 - `{"type":"final", segment:{segment_id,start,end,text}, text}` — 발화 확정
+- `{"type":"dropped", chunks}` — 서버가 처리를 따라가지 못해 오래된 오디오를 버렸다(그만큼 텍스트가 빠진다)
 - 텍스트 `stop`을 보내면 남은 발화를 확정하고 `{"type":"closed", text}`로 닫는다
 
+전사는 **스레드**에서 돌고 수신은 계속 흐른다 — 전사 중에도 `/health` 같은 다른 요청이 응답한다.
+부분 전사는 매번 끝 구간(`VT_STREAM_INTERIM_WINDOW_S`, 기본 3초)만 다시 전사하므로 발화가
+길어져도 한 번의 비용이 늘지 않는다. 지연이 중요한 기기라면 `VT_STREAM_MODEL_SIZE=base`로
+스트리밍 모델만 낮춘다(파일 전사는 `VT_MODEL_SIZE` 그대로).
+
 VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 끊겨도 확정문은 서버에 남고,
-같은 `session_id`로 다시 붙으면 `ready`에 실려 온다.
+같은 `session_id`로 다시 붙으면 `ready`에 실려 온다. 실측(17.6초 발화, small 모델): 실시간 대비
+1.09배, 전사 중 `/health` 응답 최대 41ms — 상세는 `docs/verification-issue-22.md`.
 
 ## 지원 형식
 
@@ -439,6 +446,9 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 | `VT_TRANSLATE_OFFLINE` | `1` | 로컬 캐시만 쓰고 외부 연결을 하지 않는다 |
 | `VT_VAD` | `silero` | `silero` 또는 `energy`(의존성 없음) |
 | `VT_STREAM_SILENCE_MS` | `1000` | 이만큼 조용하면 발화를 확정한다 |
+| `VT_STREAM_INTERIM_WINDOW_S` | `3.0` | 부분 전사가 매번 다시 전사하는 끝 구간(초) |
+| `VT_STREAM_MODEL_SIZE` | (없음) | 스트리밍 전용 모델 등급. 비우면 `VT_MODEL_SIZE` |
+| `VT_STREAM_QUEUE_CHUNKS` | `100` | 수신 큐 상한(0.1초 청크). 넘으면 오래된 청크를 버린다 |
 | `VT_LANGUAGE_THRESHOLD` | `0.5` | 검출 신뢰도가 이보다 낮으면 `low_confidence` |
 | `VT_LANGUAGE_HINTS` | `none`(끔) | 코드 스위칭용 어휘 힌트(`,` 구분, `none`·`-`면 끔) |
 | `VT_HINT_POLICY` | `auto` | `auto`·`always`·`off` |
@@ -476,7 +486,8 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 `docs/verification-issue-9.md`(번역), `docs/verification-issue-10.md`(편집기),
 `docs/verification-issue-12.md`(검색·보관함), `docs/verification-issue-13.md`(요약),
 `docs/verification-issue-14.md`(노트 연동·공유),
-`docs/verification-quality-2026-11-29.md`(반복 환각·힌트 누수·보관함 오염)에 결과를 남겼다.
+`docs/verification-quality-2026-11-29.md`(반복 환각·힌트 누수·보관함 오염),
+`docs/verification-issue-22.md`(실시간 전사 서버 멈춤)에 결과를 남겼다.
 편집기는 실제 Chromium으로 화면까지 확인한다(파형 픽셀 검사, 클릭 → 재생 위치, 되돌리기).
 
 ## 범위
