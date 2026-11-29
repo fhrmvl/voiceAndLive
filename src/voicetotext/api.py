@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import threading
+import uuid
 from dataclasses import replace
 from pathlib import Path
 from typing import Annotated
@@ -265,7 +268,11 @@ def _readable(job) -> str:
     return segments_as_text(job.segments, job.speaker_labels)
 
 
-def create_app(settings: Settings | None = None, engine: Engine | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    engine: Engine | None = None,
+    live_asker=None,
+) -> FastAPI:
     settings = settings or Settings()
     app = FastAPI(title="voicetotext", version="0.1.0", description="무료·로컬 음성전사 API")
     store = JobStore(settings)
@@ -294,6 +301,15 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         if not stream_engine:
             stream_engine.append(build_engine(replace(settings, model_size=size)))
         return stream_engine[0]
+
+    # 회의 중 실시간 질문용 답변기(Issue #23) — 요약기와 같은 로컬 경로.
+    # 주입되는 것(`live_asker`)은 **백엔드**(generate·stream_generate)
+    # 이고, 세그먼트 점수 매기는 LiveAnswerer로 감싼 뒤 쓴다.
+    def get_live_answerer():
+        from .live import LiveAnswerer, build_live_backend
+
+        backend = live_asker if live_asker is not None else build_live_backend(settings)
+        return LiveAnswerer(backend, evidence_limit=settings.ask_evidence_limit)
 
     @app.get("/health")
     def health() -> dict:
@@ -1025,6 +1041,44 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
 
             consumer = asyncio.create_task(consume())
 
+            # 세션 질문(Issue #23) — **전사가 도는 동안에도** 답이 흘러야 하므로
+            # 별도 태스크에서 만들고, 수신 루프는 즉시 계속한다(AC-3).
+            async def _answer_live(task_id: str, question: str, sess, send) -> None:
+                from .live import AskRejected
+
+                try:
+                    answerer = get_live_answerer()
+                except AskRejected as exc:
+                    await send(
+                        {"type": "answer_error", "id": task_id, "detail": str(exc)}
+                    )
+                    return
+                segments = [s.as_dict() for s in sess.segments]
+
+                try:
+                    gen = answerer.answer(question, segments)
+                    while True:
+                        # 생성기는 **스레드**에서 다음 이벤트 하나씩 꺼낸다 —
+                        # 그래야 모델이 토큰을 뱉는 대로 그 즉시 프레임이 나간다
+                        # (모든 이벤트를 쌓으면 첫 토큰이 끝날 때까지 기다린다).
+                        # next()는 I/O가 아니면 바로 돌아오므로 이벤트 루프가 막히지 않는다.
+                        kind, value = await asyncio.to_thread(gen.__next__)
+                        if kind == "evidence":
+                            await send(
+                                {"type": "answer_evidence", "id": task_id, "evidence": value}
+                            )
+                        elif kind == "delta":
+                            await send({"type": "answer_delta", "id": task_id, "text": value})
+                        elif kind == "done":
+                            await send({"type": "answer_done", "id": task_id, **value.as_dict()})
+                            break
+                except StopIteration:
+                    pass
+                except AskRejected as exc:
+                    await send(
+                        {"type": "answer_error", "id": task_id, "detail": str(exc)}
+                    )
+
             while True:
                 message = await websocket.receive()
                 if message["type"] == "websocket.disconnect":
@@ -1046,6 +1100,22 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
                     if payload.strip() in {"stop", "close"}:
                         stopping = True
                         break
+                    # 회의 중 질문(Issue #23) — {"type":"ask","question":"..."}
+                    # 전사가 도는 **동안에도** 답이 토큰 단위로 흘러야 하므로
+                    # 별도 태스크에서 만들고, 수신 루프는 즉시 계속한다.
+                    if payload.lstrip().startswith("{"):
+                        try:
+                            body = json.loads(payload)
+                        except json.JSONDecodeError:
+                            await send({"type": "error", "detail": "텍스트는 JSON(ask)이거나 stop이어야 합니다"})
+                            continue
+                        if body.get("type") == "ask":
+                            question = str(body.get("question") or "").strip()
+                            if not question:
+                                await send({"type": "error", "detail": "질문이 비어 있습니다"})
+                                continue
+                            task_id = f"ask-{uuid.uuid4().hex[:8]}"
+                            asyncio.create_task(_answer_live(task_id, question, session, send))
 
             await audio_queue.put(None)
             await consumer
