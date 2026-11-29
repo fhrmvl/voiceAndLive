@@ -33,7 +33,14 @@
   .empty { color: var(--dim); padding: 22px 0; }
   .del { color: var(--dim); }
   .del:hover { color: #dc2626; border-color: #dc2626; }
+  .sum { color: var(--dim); }
+  .sum:hover { color: var(--accent); border-color: var(--accent); }
   .count { color: var(--dim); font-size: 13px; }
+  .sum-modal { border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin: 14px 0; }
+  .sum-modal h3 { margin: 0 0 8px; font-size: 15px; }
+  .sum-modal dl { margin: 0; display: grid; grid-template-columns: 72px 1fr; gap: 4px 10px; }
+  .sum-modal dt { color: var(--dim); font-size: 13px; }
+  .sum-modal dd { margin: 0; }
   /* 휴대폰 세로(≤520px): 이름이 한 줄을 다 쓰고, 날짜·길이는 다음 줄에서 지우기와
      나란히 놓인다. */
   @media (max-width: 520px) {
@@ -142,7 +149,14 @@ async function loadList(append = false) {
     del.textContent = '지우기';
     del.addEventListener('click', () => remove(item.id, item.filename));
 
-    row.append(name, meta, del);
+    const sum = document.createElement('button');
+    sum.className = 'sum';
+    sum.type = 'button';
+    sum.textContent = '회의 정리';
+    sum.title = '이 기록을 로컬 모델로 회의 정리(요약·결정·할 일)로 만든다';
+    sum.addEventListener('click', () => summarize(item.id, item.filename, sum));
+
+    row.append(name, meta, sum, del);
     frag.append(row);
   }
   el.out.append(frag);
@@ -158,6 +172,51 @@ async function remove(id, filename) {
     return;
   }
   await run();
+}
+
+// 회의 정리 — 로컬 모델이 도는 동안(수 초) 버튼이 기다리는 표시가 된다.
+async function summarize(id, filename, button) {
+  const original = button.textContent;
+  button.disabled = true;
+  button.textContent = '정리하는 중…';
+  let res;
+  try {
+    res = await fetch(`/recordings/${id}/summarize`, { method: 'POST' });
+  } catch (error) {
+    alert('정리를 만들 수 없습니다: ' + error.message);
+    button.disabled = false;
+    button.textContent = original;
+    return;
+  }
+  button.disabled = false;
+  button.textContent = original;
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    alert(body.detail || '정리를 만들지 못했습니다.');
+    return;
+  }
+  const body = await res.json();
+  const box = document.createElement('div');
+  box.className = 'sum-modal';
+  const title = document.createElement('h3');
+  title.textContent = `회의 정리 — ${filename}`;
+  const dl = document.createElement('dl');
+  const rows = [
+    ['요약', body.summary || '—'],
+    ['주제', (body.topics || []).join(', ') || '—'],
+    ['결정', (body.decisions || []).join(' · ') || '—'],
+    ['할 일', (body.todos || []).map((t) => (t && t.text) ? t.text : t).join(' · ') || '—'],
+    ['분위기', body.sentiment || '—'],
+  ];
+  for (const [dt, dd] of rows) {
+    dl.append(
+      Object.assign(document.createElement('dt'), { textContent: dt }),
+      Object.assign(document.createElement('dd'), { textContent: dd }),
+    );
+  }
+  box.append(title, dl);
+  el.out.prepend(box);
+  box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
 async function runSearch(query) {

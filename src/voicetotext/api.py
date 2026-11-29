@@ -272,6 +272,7 @@ def create_app(
     settings: Settings | None = None,
     engine: Engine | None = None,
     live_asker=None,
+    summarizer=None,
 ) -> FastAPI:
     settings = settings or Settings()
     app = FastAPI(title="voicetotext", version="0.1.0", description="무료·로컬 음성전사 API")
@@ -280,6 +281,8 @@ def create_app(
     app.state.sessions = sessions
     app.state.store = store
     app.state.settings = settings
+    # 회의 정리용 모델 — 주입 안 하면 경로가 만들 때 만든다.
+    app.state.summarizer = summarizer
     # 작업별 편집 이력(Issue #10 AC-3) — 프로세스 안에서만 산다.
     app.state.editors = {}
 
@@ -352,6 +355,8 @@ def create_app(
         file: Annotated[UploadFile, File(description="오디오·영상 파일")],
         language: Annotated[str | None, Form(description="ko·en·ja·zh, 비우면 자동 검출")] = None,
         num_speakers: Annotated[int | None, Form(description="화자 수(비우면 자동 추정)")] = None,
+        auto_summary: Annotated[str | None, Form(description="1이면 전사 끝나자마자 회의 정리 자동 생성")]
+        = None,
     ):
         filename = file.filename or ""
         if num_speakers is not None and not 1 <= num_speakers <= 8:
@@ -396,7 +401,17 @@ def create_app(
             store.discard(job.id)
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-        run_job_async(store, settings, active, job.id, upload, requested, num_speakers)
+        run_job_async(
+            store,
+            settings,
+            active,
+            job.id,
+            upload,
+            requested,
+            num_speakers,
+            auto_summary=auto_summary in ("1", "true", "yes", "on"),
+            summarizer=app.state.summarizer,
+        )
         job.language = requested
         job.detection_skipped = requested is not None
         return job.as_dict()
@@ -558,7 +573,7 @@ def create_app(
         if not isinstance(job, Job):
             return job
         try:
-            result = summarize_job(job, settings)
+            result = summarize_job(job, settings, summarizer=app.state.summarizer)
         except SummaryError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         payload = result.as_dict()
@@ -791,6 +806,43 @@ def create_app(
             raise HTTPException(status_code=404, detail="그런 공유 링크가 없습니다")
         revoke(settings, token)
         return {"id": recording_id, "revoked": True}
+
+    # --- 보관함 기록 회의 정리 -------------------------------------------
+    @app.post("/recordings/{recording_id}/summarize")
+    def summarize_recording_route(recording_id: str):
+        """보관함의 기록을 회의 정리로 요약한다.
+
+        전사 작업이 메모리에 남아 있지 않아도(서버 재시작 후) 색인의
+        세그먼트를 써서 된다. 만든 정리는 <recording>/summary.json에
+        남고, ``GET``으로 다시 볼 수 있다. 기존 요약은 덮어쓴다.
+        """
+        from .summarize import SummaryError, save_summary, summarize_recording
+
+        from .search import open_index
+
+        if open_index(settings).get_recording(recording_id) is None:
+            raise HTTPException(status_code=404, detail="그 기록이 없습니다")
+        try:
+            result = summarize_recording(settings, recording_id, summarizer=app.state.summarizer)
+        except SummaryError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        payload = result.as_dict()
+        saved_at = save_summary(settings, recording_id, payload)
+        return {"id": recording_id, **payload, "saved_at": saved_at}
+
+    @app.get("/recordings/{recording_id}/summary")
+    def get_recording_summary(recording_id: str):
+        """이 기록의 회의 정리(없으면 404)."""
+        from .summarize import load_summary
+
+        from .search import open_index
+
+        if open_index(settings).get_recording(recording_id) is None:
+            raise HTTPException(status_code=404, detail="그 기록이 없습니다")
+        found = load_summary(settings, recording_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail="아직 회의 정리가 없습니다")
+        return {"id": recording_id, **found}
 
     @app.get("/shared/{token}", response_class=HTMLResponse)
     def shared_page(token: str, format: str = ""):
