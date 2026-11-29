@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from dataclasses import replace
 from pathlib import Path
 from typing import Annotated
 
@@ -280,6 +282,18 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         if engine is None:
             engine = build_engine(settings)
         return engine
+
+    # 스트리밍 전용 엔진(Issue #22) — 지연이 중요해 모델 등급을 따로 고를 수 있다.
+    # 설정이 비어 있거나 엔진을 주입받았으면 파일 전사와 같은 엔진을 쓴다.
+    stream_engine: list[Engine] = []
+
+    def get_stream_engine() -> Engine:
+        size = (settings.stream_model_size or "").strip()
+        if not size or engine is not None:
+            return get_engine()
+        if not stream_engine:
+            stream_engine.append(build_engine(replace(settings, model_size=size)))
+        return stream_engine[0]
 
     @app.get("/health")
     def health() -> dict:
@@ -953,7 +967,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
                 return
             session = sessions.get_or_create(hello.get("session_id"), requested)
             try:
-                active = get_engine()
+                active = get_stream_engine()
             except MediaError as exc:
                 await websocket.send_json({"type": "error", "detail": str(exc)})
                 await websocket.close(code=1011)
@@ -970,37 +984,81 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
                 }
             )
 
-            while True:
-                message = await websocket.receive()
-                if message["type"] == "websocket.disconnect":
-                    break
-                if (audio := message.get("bytes")) is not None:
-                    for segment in streamer.feed(audio):
-                        await websocket.send_json(
+            # 전사는 **스레드**에서 돌린다(Issue #22). async 함수 안에서 동기 전사를
+            # 부르면 그동안 이벤트 루프가 막혀 오디오 수신·하트비트·다른 HTTP 요청이
+            # 모두 멈췄다(17초 발화에서 /health조차 응답하지 못했다).
+            # 수신은 계속 하고, 소비가 밀리면 큐 상한으로 막는다.
+            audio_queue: asyncio.Queue[bytes | None] = asyncio.Queue(
+                maxsize=settings.stream_queue_chunks
+            )
+            send_lock = asyncio.Lock()
+            dropped = 0
+            stopping = False
+
+            async def send(payload: dict) -> None:
+                async with send_lock:
+                    await websocket.send_json(payload)
+
+            async def consume() -> None:
+                nonlocal dropped
+                while True:
+                    chunk = await audio_queue.get()
+                    if chunk is None:
+                        return
+                    for segment in await asyncio.to_thread(streamer.feed, chunk):
+                        await send(
                             {
                                 "type": "final",
                                 "segment": segment.as_dict(),
                                 "text": session.transcript(),
                             }
                         )
-                    partial = streamer.interim()
+                    partial = await asyncio.to_thread(streamer.interim)
                     if partial:
-                        await websocket.send_json(
+                        await send(
                             {"type": "interim", "text": partial, "session_text": session.transcript()}
                         )
+                    # 오디오를 버렸으면 소비가 따라잡았으니 그 사실을 알린다.
+                    if dropped:
+                        await send({"type": "dropped", "chunks": dropped})
+                        dropped = 0
+
+            consumer = asyncio.create_task(consume())
+
+            while True:
+                message = await websocket.receive()
+                if message["type"] == "websocket.disconnect":
+                    break
+                if (audio := message.get("bytes")) is not None:
+                    try:
+                        audio_queue.put_nowait(audio)
+                    except asyncio.QueueFull:
+                        # 소비가 못 따라간다 — 가장 오래된 청크를 버려 지연이 무한히
+                        # 쌓이지 않게 한다(마이크 입력이 밀리는 것보다 낫다).
+                        try:
+                            audio_queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            pass
+                        audio_queue.put_nowait(audio)
+                        dropped += 1
                 elif message.get("text"):
                     payload = message["text"]
                     if payload.strip() in {"stop", "close"}:
-                        for segment in streamer.flush():
-                            await websocket.send_json(
-                                {
-                                    "type": "final",
-                                    "segment": segment.as_dict(),
-                                    "text": session.transcript(),
-                                }
-                            )
-                        await websocket.send_json({"type": "closed", "text": session.transcript()})
+                        stopping = True
                         break
+
+            await audio_queue.put(None)
+            await consumer
+            if stopping:
+                for segment in await asyncio.to_thread(streamer.flush):
+                    await send(
+                        {
+                            "type": "final",
+                            "segment": segment.as_dict(),
+                            "text": session.transcript(),
+                        }
+                    )
+                await send({"type": "closed", "text": session.transcript()})
         except WebSocketDisconnect:
             pass
         finally:

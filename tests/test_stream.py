@@ -188,3 +188,103 @@ def test_interim_rate_limited(monkeypatch):
     calls = engine.calls
     assert transcriber.interim() is None  # 간격 제한
     assert engine.calls == calls
+
+
+# ------------------------------------------- 스트리밍 지연·이벤트 루프 (Issue #22)
+
+
+def test_interim_cost_does_not_grow_with_utterance():
+    """AC-3: 발화가 길어져도 한 번의 부분 전사 호출 수가 늘지 않는다.
+
+    비용은 "전사 호출 횟수 × 창 길이"다. 발화 길이가 세 배가 되어도 한 번의
+    호출에서 전사하는 횟수가 같으면 비용도 같다(실측으로는 창 길이에 머문다).
+    """
+    from voicetotext.stream import StreamSession, StreamTranscriber
+
+    settings = Settings(work_dir="/tmp/voicetotext-test", vad="energy")
+
+    def calls_for(seconds: float) -> tuple[int, int]:
+        engine = FakeEngine("가")
+        transcriber = StreamTranscriber(StreamSession(session_id="s"), engine, settings)
+        transcriber.feed(tone_pcm(seconds, amp=20_000))
+        before = engine.calls
+        transcriber._last_interim_at = 0.0
+        transcriber.interim(min_seconds=0.0, interval=0.0, window_seconds=2.0)
+        return engine.calls - before, len(transcriber.vad.pending())
+
+    short_calls, _ = calls_for(3.0)
+    long_calls, pcm_len = calls_for(18.0)
+    assert pcm_len > 15 * 16000 * 2  # 정말 긴 발화인지 확인
+    assert long_calls <= short_calls + 1  # 발화 길이에 비례해 늘지 않는다
+
+
+def test_interim_head_cache_resets_after_utterance():
+    """발화가 확정되면 다음 발화의 부분 전사는 처음부터 다시 센다."""
+    from voicetotext.stream import StreamSession, StreamTranscriber
+
+    settings = Settings(work_dir="/tmp/voicetotext-test", vad="energy")
+    transcriber = StreamTranscriber(StreamSession(session_id="s"), FakeEngine("가"), settings)
+    transcriber.feed(tone_pcm(6.0, amp=20_000))
+    transcriber.interim(min_seconds=0.0, interval=0.0, window_seconds=2.0)
+    assert transcriber._head_pieces
+    transcriber.feed(silence_pcm(1.5))  # 침묵 1초 초과 → 발화 확정
+    assert transcriber._head_pieces == []
+    assert transcriber._head_len == 0
+
+
+def test_stream_answers_health_while_transcribing():
+    """AC-1: 전사 중에도 다른 요청이 막히지 않는다(이벤트 루프 비차단)."""
+    import threading
+
+    state = {"inside": threading.Event(), "release": threading.Event()}
+
+    class BlockingEngine(FakeEngine):
+        def transcribe(self, wav_path):
+            state["inside"].set()
+            state["release"].wait(10)
+            return super().transcribe(wav_path)
+
+    client = make_client(BlockingEngine("느린 결과"))
+    with client.websocket_connect("/stream") as ws:
+        ws.send_json({"session_id": None})
+        ws.receive_json()
+        ws.send_bytes(tone_pcm(0.6, amp=20_000))
+        assert state["inside"].wait(5)  # 전사가 시작됐다
+        # 전사가 끝나지 않은 상태에서 health를 부른다 — 막히면 여기서 멈춘다.
+        started = time.perf_counter()
+        assert client.get("/health").status_code == 200
+        assert time.perf_counter() - started < 2.0
+        state["release"].set()
+        assert ws.receive_json()["type"] in {"interim", "final"}
+
+
+def test_stream_queue_drops_old_audio_when_consumer_lags():
+    """AC-4: 소비가 밀리면 오래된 오디오를 버리고 dropped 프레임으로 알린다."""
+    import threading
+
+    state = {"inside": threading.Event(), "release": threading.Event()}
+
+    class BlockingEngine(FakeEngine):
+        def transcribe(self, wav_path):
+            state["inside"].set()
+            state["release"].wait(10)
+            return super().transcribe(wav_path)
+
+    client = make_client(BlockingEngine("결과"))
+    with client.websocket_connect("/stream") as ws:
+        ws.send_json({"session_id": None})
+        ws.receive_json()
+        ws.send_bytes(tone_pcm(0.6, amp=20_000))
+        assert state["inside"].wait(5)
+        # 큐 상한(100)을 훌쩍 넘겨 보낸다 → 오래된 청크가 버려지고 dropped가 온다.
+        for _ in range(150):
+            ws.send_bytes(tone_pcm(0.1, amp=20_000))
+        state["release"].set()
+        dropped = False
+        for _ in range(20):
+            message = ws.receive_json()
+            if message["type"] == "dropped":
+                assert message["chunks"] > 0
+                dropped = True
+                break
+        assert dropped
