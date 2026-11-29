@@ -118,6 +118,12 @@ class AskRequest(BaseModel):
     )
 
 
+class HotwordsRequest(BaseModel):
+    """고유명사 사전 전체 교체(Issue #21): ``{"words": ["김경민", "VOTX"]}``."""
+
+    words: list[str] = Field(default_factory=list, max_length=100)
+
+
 def _extension(fmt: str) -> str:
     return "notion.json" if (fmt or "").lower() in {"notion", "json"} else "md"
 
@@ -716,6 +722,63 @@ def create_app(
         app.state.store.discard(recording_id)
         app.state.editors.pop(recording_id, None)
         return {"id": recording_id, "deleted": True}
+
+    # --- 고유명사 사전(Issue #21) ----------------------------------------
+    @app.get("/hotwords")
+    def get_hotwords():
+        """등록한 고유명사 목록."""
+        from .hotwords import default_path, get_hotwords as load_hotwords
+
+        return {"words": load_hotwords(default_path(settings))}
+
+    @app.put("/hotwords")
+    def put_hotwords(body: HotwordsRequest):
+        """사전을 통째로 바꾼다. 전사에 즉시 반영된다."""
+        from .hotwords import HotwordError, default_path, set_hotwords
+
+        try:
+            words = set_hotwords(default_path(settings), body.words)
+        except HotwordError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        return {"words": words}
+
+    @app.post("/hotwords", status_code=201)
+    def add_hotword_route(body: dict):
+        """낱말 하나를 추가한다. 본문은 ``{"word": "김경민"}``."""
+        from .hotwords import HotwordError, add_hotword, default_path
+
+        word = str(body.get("word", "")).strip()
+        if not word:
+            raise HTTPException(status_code=422, detail="낱말이 필요합니다.")
+        try:
+            words = add_hotword(default_path(settings), word)
+        except HotwordError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        return {"words": words}
+
+    @app.delete("/hotwords")
+    def delete_hotword_route(body: dict):
+        """낱말 하나를 뺀다. 본문은 ``{"word": "김경민"}``."""
+        from .hotwords import default_path, remove_hotword
+
+        word = str(body.get("word", "")).strip()
+        if not word:
+            raise HTTPException(status_code=422, detail="낱말이 필요합니다.")
+        return {"words": remove_hotword(default_path(settings), word)}
+
+    @app.get("/jobs/{job_id}/hotword-candidates")
+    def hotword_candidates(job_id: str):
+        """이 기록에서 자주 나오는 낱말 — 편집기에서 사전으로 올릴 후보."""
+        from .hotwords import candidates_from_text, default_path, get_hotwords as load_hotwords
+
+        job = _done_job_or_error(store, job_id, settings)
+        if not isinstance(job, Job):
+            return job
+        segments = _edited_segments(settings, job) or []
+        text = " ".join(str(s.get("text", "")) for s in segments) or (job.transcript or "")
+        known = {w.lower() for w in load_hotwords(default_path(settings))}
+        words = [w for w in candidates_from_text(text) if w.lower() not in known]
+        return {"words": words}
 
     # --- 노트 내보내기·연동(Issue #14) ----------------------------------
     @app.get("/jobs/{job_id}/note")

@@ -40,6 +40,12 @@
   .tools button { padding: 2px 7px; font-size: 13px; }
   #hint { padding: 8px 16px; border-bottom: 1px solid var(--line); }
   .empty { padding: 40px 16px; color: #888; }
+  .chip { display: inline-flex; align-items: center; gap: 4px; font-size: 13px;
+    border: 1px solid var(--line); border-radius: 999px; padding: 2px 8px; }
+  .chip button { border: 0; background: none; padding: 0 2px; cursor: pointer; font-size: 13px;
+    color: #888; }
+  .chip button:hover { color: #e5484d; }
+  .chip.suggest { border-style: dashed; }
 </style>
 </head>
 <body>
@@ -48,11 +54,28 @@
     <h1 id="title">편집</h1>
     <span class="muted" id="meta"></span>
     <span class="grow"></span>
+    <button id="hotwords" title="전사에 쓸 고유명사 등록">고유명사</button>
     <button id="undo" title="되돌리기 (Ctrl+Z)">↶ 되돌리기</button>
     <button id="redo" title="다시 실행 (Ctrl+Shift+Z)">↷ 다시 실행</button>
     <span id="saved" class="muted" aria-live="polite"></span>
   </div>
 </header>
+<section id="hw" hidden style="border-bottom: 1px solid var(--line); padding: 10px 16px; display: grid; gap: 8px;">
+  <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+    <b style="font-size: 13px;">등록한 낱말</b>
+    <span id="hw-words" class="muted" style="font-size: 13px;"></span>
+  </div>
+  <div style="display: flex; gap: 8px;">
+    <input id="hw-new" placeholder="고유명사 추가 (예: 김경민, VOTX)" maxlength="50"
+      style="flex: 1; font: inherit; padding: 5px 8px; border-radius: 8px; border: 1px solid var(--line); background: Canvas; color: inherit;" />
+    <button id="hw-add" class="primary">추가</button>
+  </div>
+  <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+    <b style="font-size: 13px;">이 기록의 빈출 낱말</b>
+    <span id="hw-candidates" style="display: flex; gap: 4px; flex-wrap: wrap;"></span>
+  </div>
+  <div id="hw-status" class="muted" style="font-size: 12px;"></div>
+</section>
 <div id="hint" class="muted">문장을 고치면 자동으로 저장됩니다. 시각을 눌러 그 지점부터 듣고,
   문장 아래 <b>나누기</b>·<b>합치기</b>·<b>삭제</b>로 편집합니다.</div>
 <div id="timeline">
@@ -81,6 +104,13 @@ const el = {
   saved: document.getElementById('saved'),
   undo: document.getElementById('undo'),
   redo: document.getElementById('redo'),
+  hotwords: document.getElementById('hotwords'),
+  hw: document.getElementById('hw'),
+  hwWords: document.getElementById('hw-words'),
+  hwCandidates: document.getElementById('hw-candidates'),
+  hwNew: document.getElementById('hw-new'),
+  hwAdd: document.getElementById('hw-add'),
+  hwStatus: document.getElementById('hw-status'),
 };
 
 function clock(seconds) {
@@ -375,6 +405,109 @@ document.addEventListener('keydown', (event) => {
 });
 el.undo.addEventListener('click', () => apply({ operation: 'undo' }));
 el.redo.addEventListener('click', () => apply({ operation: 'redo' }));
+
+/* ---------- 고유명사 사전(Issue #21) ---------- */
+el.hotwords.addEventListener('click', () => {
+  el.hw.hidden = !el.hw.hidden;
+  if (!el.hw.hidden) loadHotwords();
+});
+
+async function hwJson(url, options) {
+  const response = await fetch(url, options);
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.detail || '저장하지 못했습니다');
+  return data;
+}
+
+function renderHotwords(words, candidates) {
+  el.hwWords.innerHTML = '';
+  if (!words.length) {
+    el.hwWords.textContent = '(등록된 낱말이 없습니다)';
+  } else {
+    for (const word of words) {
+      const chip = document.createElement('span');
+      chip.className = 'chip';
+      chip.append(document.createTextNode(word));
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = '×';
+      button.title = '제거';
+      button.addEventListener('click', () => hwRemove(word));
+      chip.append(button);
+      el.hwWords.append(chip);
+    }
+  }
+  el.hwCandidates.innerHTML = '';
+  if (!candidates.length) {
+    const none = document.createElement('span');
+    none.className = 'muted';
+    none.style.fontSize = '13px';
+    none.textContent = '(후보가 없습니다)';
+    el.hwCandidates.append(none);
+  } else {
+    for (const word of candidates) {
+      const chip = document.createElement('span');
+      chip.className = 'chip suggest';
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = '+';
+      button.title = '사전에 추가';
+      button.addEventListener('click', () => hwAdd(word));
+      chip.append(button, document.createTextNode(word));
+      el.hwCandidates.append(chip);
+    }
+  }
+}
+
+async function loadHotwords() {
+  el.hwStatus.textContent = '불러오는 중…';
+  try {
+    const [dict, cand] = await Promise.all([
+      hwJson('/hotwords'),
+      hwJson(`/jobs/${jobId}/hotword-candidates`),
+    ]);
+    renderHotwords(dict.words, cand.words);
+    el.hwStatus.textContent = '';
+  } catch (error) {
+    el.hwStatus.textContent = error.message;
+  }
+}
+
+async function hwAdd(word) {
+  el.hwStatus.textContent = '저장 중…';
+  try {
+    await hwJson('/hotwords', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ word }) });
+    el.hwNew.value = '';
+    await loadHotwords();
+    el.hwStatus.textContent = '추가했습니다 — 다음 전사에 반영됩니다.';
+  } catch (error) {
+    el.hwStatus.textContent = error.message;
+  }
+}
+
+async function hwRemove(word) {
+  el.hwStatus.textContent = '저장 중…';
+  try {
+    await hwJson('/hotwords', { method: 'DELETE', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ word }) });
+    await loadHotwords();
+    el.hwStatus.textContent = '';
+  } catch (error) {
+    el.hwStatus.textContent = error.message;
+  }
+}
+
+el.hwAdd.addEventListener('click', () => {
+  const word = el.hwNew.value.trim();
+  if (word) hwAdd(word);
+});
+el.hwNew.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && el.hwNew.value.trim()) {
+    event.preventDefault();
+    hwAdd(el.hwNew.value.trim());
+  }
+});
 window.addEventListener('resize', () => requestAnimationFrame(drawRegions));
 
 // 검색 결과에서 넘어올 때 `?t=12.5`처럼 시각을 받으면 그 지점부터 들려준다(Issue #12).

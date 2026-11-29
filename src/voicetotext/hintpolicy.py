@@ -60,6 +60,30 @@ def hint_dominated(text: str, hints: list[str]) -> bool:
     return hit / len(tokens) > DOMINATED_RATIO
 
 
+def hint_echo(text: str, hints: list[str]) -> bool:
+    """텍스트 *끝*에서 힌트 낱말 2개 이상이 붙어 나온 경우(모델 에코).
+
+    모델이 어휘 목록 자체를 전사문 끝에 뱉는 일이 있다(실측:
+    ``"…하거든 김경민, 김수윤, 김수윤, 김희윤"``, Issue #21). 발화에 없던
+    이름이 전사문에 끼어드는 경우(AC-2)이고, 힌트 없이 다시 전사한다.
+    힌트가 하나만 남아 있으면 실제 발화였을 수도 있어서 건드리지 않는다 —
+    힌트 하나가 문장 끝에 붙은 것은 ``strip_leaked_hint``가 따로 다룬다.
+    """
+    if not hints:
+        return False
+    tokens = [t for t in _tokens(text) if t]
+    if len(tokens) < 2:
+        return False
+    hint_set = {h.lower() for h in hints}
+    run = 0
+    for token in reversed(tokens):
+        if token.lower() in hint_set:
+            run += 1
+        else:
+            break
+    return run >= 2
+
+
 def pick(candidates: list[tuple[str | None, str]], hints: list[str]) -> tuple[str | None, str]:
     """힌트 사용 여부가 다른 후보들 중 나은 것을 고른다.
 
@@ -73,13 +97,43 @@ def pick(candidates: list[tuple[str | None, str]], hints: list[str]) -> tuple[st
     usable = [
         (h, t)
         for h, t in candidates
-        if t and not hint_dominated(t, hints) and not looks_hallucinated(t)
+        if t and not hint_dominated(t, hints) and not hint_echo(t, hints)
+        and not looks_hallucinated(t)
     ]
     if usable:
         return max(usable, key=lambda pair: len(pair[1]))
     # 다 못 쓰는 후보면 힌트에 끌리지 않은 것 → 반복이 적은 것 → 긴 것 순으로.
     pool = [(h, t) for h, t in candidates if t] or candidates
-    return max(pool, key=lambda pair: (not hint_dominated(pair[1], hints), len(pair[1])))
+    return max(pool, key=lambda pair: (not hint_dominated(pair[1], hints), not hint_echo(pair[1], hints), len(pair[1])))
+
+
+def strip_hint_echo(text: str, hints: list[str]) -> str:
+    """문장 끝에 붙은 힌트 2개 이상의 연속(에코)을 걷어낸다.
+
+    재전사가 못 막고 남은 에코("…하거든 김경민, 김수윤, 김희윤")를 걷는
+    두 번째 방어다(Issue #21 AC-2). 끝에 붙은 *연속*만 지운다 — 문장 중간의
+    이름은 실제 발화일 수 있어서 건드리지 않는다. 반복 정리(``clean_repeats``)
+    가 쉼표까지 빼고 이름을 이어붙일 수 있으니("김경민김수윤김희윤"),
+    공백·문장부호를 허용한 힌트 *문구*로 끝을 소비하는 방식이다.
+    """
+    import re
+
+    if not text or not hints:
+        return text
+    ordered = sorted((re.escape(h) for h in hints), key=len, reverse=True)
+    sep = r"[\s,.!?;:·ㆍ]*"
+    pattern = re.compile("(" + sep + "(" + "|".join(ordered) + ")" + ")+$"
+)
+    match = pattern.search(text)
+    if not match:
+        return text
+    consumed = 0
+    for m in re.finditer("(" + "|".join(ordered) + ")", match.group(0)):
+        consumed += 1
+    if consumed < 2:
+        return text
+    kept = text[: match.start()].rstrip(" ,.!?;:·ㆍ")
+    return kept if kept else text
 
 
 def final_text(text: str, hints: list[str]) -> str:
