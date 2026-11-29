@@ -84,6 +84,37 @@ class ShareRequest(BaseModel):
     )
 
 
+def _with_speaker_names(store, evidence: list[dict]) -> list[dict]:
+    """보관함 질문의 근거에 화자 표시 이름을 입힌다(PATCH /speakers, Issue #6).
+
+    색인에는 ``화자1``만 남으므로, 메모리에 살아 있는 기록이면 붙인 이름으로 바꾼다.
+    """
+    labels: dict[str, dict[str, str]] = {}
+    for item in evidence:
+        recording = item.get("recording_id") or ""
+        if recording not in labels:
+            job = store.get(recording)
+            labels[recording] = dict(getattr(job, "speaker_labels", None) or {}) if job else {}
+        names = labels[recording]
+        speaker = item.get("speaker") or ""
+        item["speaker_name"] = names.get(speaker, speaker)
+    return evidence
+
+
+class AskRequest(BaseModel):
+    """전사 기록에 질문하는 본문(Issue #17): ``{"question": "예산은 얼마로 정했지?"}``."""
+
+    question: str = Field(..., min_length=1, max_length=500, description="자연어 질문(1~500자)")
+    recording: str | None = Field(
+        default=None,
+        description="질문할 기록 id. 비우면 보관함 전체에서 근거를 찾는다",
+    )
+    limit: int | None = Field(
+        default=None,
+        description="근거 문장 수 상한(기본 VT_ASK_EVIDENCE_LIMIT=5)",
+    )
+
+
 def _extension(fmt: str) -> str:
     return "notion.json" if (fmt or "").lower() in {"notion", "json"} else "md"
 
@@ -94,6 +125,39 @@ def _edited_segments(settings, job) -> list[dict] | None:
     from .export import job_segments
 
     return job_segments(edited_job(job, settings))
+
+
+def _evidence_limit(settings, requested: int | None) -> int:
+    """근거 문장 수 상한 — 요청 값과 기본값을 함께 지킨다(1~12)."""
+    base = int(getattr(settings, "ask_evidence_limit", 5) or 5)
+    value = base if requested is None else int(requested)
+    return max(1, min(value, 12))
+
+
+def _answer_response(question: str, evidence: list[dict], settings, limit, *, asker=None) -> dict:
+    """근거로 답한다.
+
+    - 근거가 없으면 **모델을 부르지 않고** not_found를 돌려준다(AC-5). 모델 서버가
+      꺼져 있어도 같은 답이다 — 부를 모델이 없는 것과 답을 만들 근거가 없는 것을
+      함께 503으로 몰면 사용자는 사유를 알 수 없다.
+    - 모델 서버 없음·비로컬 주소는 503(AC-4). 이 검사는 요청을 보내기 전에 한다.
+    """
+    from .ask import Answer, AskError, ask_question, build_asker
+
+    count = _evidence_limit(settings, limit)
+    if not evidence:
+        return Answer(
+            question=question,
+            answer="근거에서 찾지 못했습니다.",
+            status="not_found",
+            notes=["질문한 낱말이 기록에 없어 모델을 부르지 않았습니다"],
+        ).as_dict()
+    try:
+        active = build_asker(settings, asker=asker)
+        answer = ask_question(question, evidence, asker=active, limit=count)
+    except AskError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return answer.as_dict()
 
 
 def _deliverable(settings, store, job_id: str):
@@ -208,6 +272,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
     sessions = SessionStore()
     app.state.sessions = sessions
     app.state.store = store
+    app.state.settings = settings
     # 작업별 편집 이력(Issue #10 AC-3) — 프로세스 안에서만 산다.
     app.state.editors = {}
 
@@ -496,6 +561,56 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         if found is None:
             raise HTTPException(status_code=404, detail="아직 요약하지 않았습니다")
         return {"id": job.id, **found}
+
+    # --- 전사 기록에 질문하기(Issue #17) --------------------------------
+    @app.post("/jobs/{job_id}/ask")
+    def ask_recording(job_id: str, body: AskRequest):
+        """기록 하나에 질문한다 — 그 기록의 편집본 세그먼트에서 근거를 고른다(AC-1·AC-2).
+
+        답과 함께 근거(기록 id·시각·화자·문장)를 주고, 근거에서 확인되지 않는
+        숫자·이름은 ``unsupported``로 알린다(AC-3). 근거가 없으면 모델을 부르지
+        않는다(AC-5).
+        """
+        from .ask import rank_segments
+
+        question = (body.question or "").strip()
+        if not question:
+            raise HTTPException(status_code=422, detail="질문이 비어 있습니다")
+        job = _done_job_or_error(store, job_id, settings)
+        if not isinstance(job, Job):
+            return job
+        segments = _edited_segments(settings, job) or []
+        evidence = rank_segments(
+            question,
+            segments,
+            limit=_evidence_limit(settings, body.limit),
+            recording_id=job.id,
+            filename=job.filename or job.id,
+            labels=dict(getattr(job, "speaker_labels", None) or {}),
+        )
+        return _answer_response(question, evidence, settings, body.limit, asker=None)
+
+    @app.post("/ask")
+    def ask_library(body: AskRequest):
+        """보관함 전체에 질문한다 — 색인(#12)에서 근거를 고른다.
+
+        ``recording``을 주면 그 기록으로 범위를 좁힌다.
+        """
+        from .ask import find_evidence
+        from .search import open_index
+
+        question = (body.question or "").strip()
+        if not question:
+            raise HTTPException(status_code=422, detail="질문이 비어 있습니다")
+        evidence = find_evidence(
+            open_index(settings),
+            question,
+            recording_id=(body.recording or None),
+            limit=_evidence_limit(settings, body.limit),
+        )
+        return _answer_response(
+            question, _with_speaker_names(store, evidence), settings, body.limit, asker=None
+        )
 
     @app.get("/jobs/{job_id}/export/{fmt}")
     def export_job(job_id: str, fmt: str):

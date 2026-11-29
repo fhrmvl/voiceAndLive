@@ -171,6 +171,13 @@ class Settings:
             "네, 여보세요. 아 네, 그러니까요. 맞아요, 그렇죠. 회의 시작하겠습니다.",
         )
     )
+    # 질문 답변(Issue #17): 답변 모델은 요약 모델과 같은 로컬 경로를 쓴다.
+    # 비우면 요약 모델을 그대로 쓰고, 적으면 그 모델로 바꾼다.
+    ask_model: str = field(default_factory=partial(_env, "VT_ASK_MODEL", ""))
+    # 한 번에 모델에 주는 근거 문장 수 — 늘리면 작은 모델이 근거를 섞어 쓴다.
+    ask_evidence_limit: int = field(
+        default_factory=partial(_int, "VT_ASK_EVIDENCE_LIMIT", 5)
+    )
     # 노트 연동(Issue #14): Obsidian·Notion이 읽는 Markdown·JSON을 두는 폴더.
     # 비우면 data_dir/notes — Obsidian vault의 하위 폴더를 지정해 바로 볼 수 있다.
     note_export_dir: str = field(default_factory=partial(_env, "VT_NOTE_DIR", ""))

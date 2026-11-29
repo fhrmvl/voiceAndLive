@@ -25,6 +25,7 @@
 | 잘못 받아쓴 문장 고치기 | 브라우저 편집기 | 없음 |
 | 지난 전사 찾기 | 보관함 검색 | 없음 |
 | 회의 내용 요약·할 일 뽑기 | `POST /jobs/{id}/summarize` | Ollama + 소형 모델(무료) |
+| 기록에 말로 묻고 답 받기 | `POST /jobs/{id}/ask` (근거 문장 함께) | Ollama + 소형 모델(무료) |
 | Obsidian·Notion으로 보내기 | 노트 내보내기 | 없음 |
 | 동료에게 읽기 전용 링크로 보내기 | 공유 링크 | 없음 |
 
@@ -199,6 +200,33 @@ curl -X POST http://127.0.0.1:8000/jobs/<id>/summarize
 - Ollama가 꺼져 있으면 `503`이 납니다. `ollama serve`를 켜 두세요.
 - 요약 모델 주소는 **로컬만** 허용합니다. 외부 주소를 넣으면 거절합니다.
 
+### 기록에 묻기 — "그때 예산 얼마로 정했지?"
+
+요약은 회의 전체를 다섯 문장으로 줄이므로, 개별 질문에는 답하지 못합니다. 질문은 다릅니다 —
+**전사문에서 관련 문장을 먼저 찾아** 그 문장만 모델에 주고 답을 받습니다.
+
+```bash
+# 기록 하나에 묻기
+curl -X POST http://127.0.0.1:8000/jobs/<id>/ask \
+  -H 'content-type: application/json' -d '{"question": "김 대리는 언제까지 뭘 해야 해?"}'
+
+# 보관함 전체에 묻기(여러 기록에서 찾음)
+curl -X POST http://127.0.0.1:8000/ask \
+  -H 'content-type: application/json' -d '{"question": "예산 증액률은?"}'
+```
+
+돌아오는 것: `answer`(답), `evidence`(근거 문장 — 기록 id·몇 초·화자·문장),
+`unsupported`(근거에서 확인되지 않는 숫자·이름), `status`(`answered`|`not_found`).
+
+- **답과 근거를 함께** 줍니다. 답만 믿지 말고 `evidence`의 문장을 보세요 — 그 문장이
+  회의에 실제로 있던 말입니다.
+- **근거가 없으면 모델을 부르지 않습니다.** `status`가 `not_found`로 오고, 지어낸 답이 나오지
+  않습니다. `notes`에 이유가 적힙니다.
+- 답에 근거에 없는 숫자·이름이 섞이면 `unsupported`에 표시됩니다("3월 5일" 같은 것).
+  `10%`·`10퍼센트`는 같은 값으로 봅니다.
+- 준비는 요약과 같습니다(`ollama serve` + 모델). 안내서 9장의 `요약이 503`과 같은 이유입니다.
+- 모델 주소는 **로컬만** 허용합니다. 외부 주소나 꺼진 모델이면 아무것도 내보내지 않고 `503`.
+
 ### Obsidian·Notion으로 보내기
 
 ```bash
@@ -268,6 +296,8 @@ VT_MODEL_SIZE=small .venv/bin/uvicorn voicetotext.main:app --port 8000
 | 전사가 `failed` | `/jobs/{id}`의 `error`를 보세요. 대개 ffmpeg 없음·손상된 파일 |
 | 요약이 `503` | `ollama serve`가 꺼져 있거나 모델이 없습니다. `ollama list`로 확인 |
 | 요약이 느림 | `VT_SUMMARIZE_MODEL`에 더 작은 모델을 지정하세요(기본값이 `qwen2.5:1.5b-instruct`) |
+| 질문에 "찾지 못했습니다"만 옴 | 기록에 그 낱말이 없거나(정상 동작 — 지어내지 않습니다) 조사·어미가 다른 형태입니다. 기록 하나에 묻는 대신 `/ask`로 보관함 전체에 물어 보세요 |
+| 질문이 `503` | 요약과 같은 이유입니다. `ollama serve`가 꺼졌거나 주소가 로컬이 아닙니다 |
 | `413` | 파일이 상한(기본 2GB)을 넘었습니다. `VT_MAX_UPLOAD_BYTES`로 올리거나 나눠 올리세요 |
 | `422` | `num_speakers`가 1~8 밖이거나, 언어 이름이 `ko`·`en`·`ja`·`zh`가 아닙니다 |
 | `400` | 빈 파일입니다 |
@@ -310,6 +340,7 @@ VT_DATA_DIR="$HOME/voicetotext-data" .venv/bin/uvicorn voicetotext.main:app --po
 - 화자 구분: speechbrain ECAPA(무료, 토큰 불필요)
 - 번역: Meta NLLB-200(오픈 가중치, 무료)
 - 요약: Ollama로 돌리는 오픈 가중치 모델(qwen2.5 등)
+- 질문 답변: 같은 로컬 모델(요약 모델을 그대로 씁니다)
 - 검색: SQLite FTS5(Python에 이미 들어 있음)
 
 선택 기능 중 **pyannote 화자 구분**만 Hugging Face 무료 토큰과 약관 동의가 필요합니다.
