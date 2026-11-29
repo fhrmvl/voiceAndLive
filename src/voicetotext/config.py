@@ -51,7 +51,14 @@ class Settings:
 
     engine: str = field(default_factory=partial(_env, "VT_ENGINE", "faster-whisper"))
     device: str = field(default_factory=partial(_env, "VT_DEVICE", "auto"))
-    model_size: str = field(default_factory=partial(_env, "VT_MODEL_SIZE", "tiny"))
+    # 기본 모델 — **small**.
+    # 실사용(2026-11-29, 21분 한국어 통화)에서 ``tiny``는 낱말을 크게 틀렸다:
+    # "점심 먹었냐?" → "잠시 먹었냐?". 같은 구간에서 ``base``는 initial_prompt가
+    # 있어야 "점심"을 듣고, ``small``은 프롬프트 없이도 "점심"을 들었다.
+    # 한 번 더 시간이 걸린다(60초 오디오로 tiny 1.5s · base 2.2s · small 5.7s —
+    # 21분 파일이 2분 남짓). 정확도를 위해 small을 기본으로 둔다. 느리면
+    # ``VT_MODEL_SIZE=base``로 낮춘다.
+    model_size: str = field(default_factory=partial(_env, "VT_MODEL_SIZE", "small"))
     download_root: str = field(default_factory=partial(_env, "VT_MODEL_DOWNLOAD_ROOT", ""))
     whisper_cpp_bin: str = field(default_factory=partial(_env, "VT_WHISPER_CPP_BIN", "whisper-cli"))
     whisper_cpp_model: str = field(default_factory=partial(_env, "VT_WHISPER_CPP_MODEL", ""))
@@ -132,6 +139,24 @@ class Settings:
     # 반복이 이 비율을 넘으면 그 구간을 다른 설정으로 다시 전사한다(0이면 재시도 안 함).
     repeat_retry_ratio: float = field(
         default_factory=partial(_float, "VT_REPEAT_RETRY_RATIO", 0.5)
+    )
+    # 무음 구간을 VAD로 걷어내고 전사한다(기본 참).
+    # 실측: 같은 60초 구간에서 VAD를 켜면 "먹었냐"가 "먹었냐"로 남고 어중간한
+    # 조각("...두 분들이" → "...부분들이")이 줄었다. 무음이 긴 통화 녹음에서
+    # 할루시네이션도 준다. 끄려면 ``VT_WHISPER_VAD=0``.
+    whisper_vad_filter: bool = field(
+        default_factory=partial(_flag_true, "VT_WHISPER_VAD", True)
+    )
+    # 전사 맥락 프롬프트(initial_prompt). **내용어를 넣지 않는다** — 모델이 그 말을
+    # 지어내 그대로 출력할 수 있다(어휘 힌트가 새어 나온 2026-11-29 사고와 같은 위험).
+    # 담화 표지·구두점 습관만 주면 유창성이 오른다: 같은 구간에서 구두점이
+    # 살아나고 문장이 끊기지 않았다. 비우면 프롬프트 없이 건다.
+    whisper_prompt: str = field(
+        default_factory=partial(
+            _env,
+            "VT_WHISPER_PROMPT",
+            "네, 여보세요. 아 네, 그러니까요. 맞아요, 그렇죠. 회의 시작하겠습니다.",
+        )
     )
     # 노트 연동(Issue #14): Obsidian·Notion이 읽는 Markdown·JSON을 두는 폴더.
     # 비우면 data_dir/notes — Obsidian vault의 하위 폴더를 지정해 바로 볼 수 있다.

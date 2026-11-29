@@ -121,6 +121,28 @@ Whisper는 한국어 문장 속 영어 단어를 한글 음차로 바꾸는 일�
 
 실측(같은 300초 구간): 고유 단어 비율 0.65 → 0.72, 힌트 누수 0회.
 
+## 낱말을 틀리게 듣는 문제 (모델 등급)
+
+반복을 막아도 작은 모델은 **낱말을 틀린다.** 실제로 21분 통화에서
+
+```
+tiny  : "잠시 먹었냐? 네, 먹었죠?"        ← 틀림
+base  : 프롬프트를 주어야 "점심 먹었냐?"
+small : 프롬프트 없이 "점심 먹었냐?"       ← 기본값으로 채택
+```
+
+같은 8.5초 구간을 세 모델로 돌려 확인했다. 그래서 **기본 모델을 `small`로 올렸다**.
+속도는 60초 오디오에 5.7초(21분 → 약 2분)로 실사용에 충분하다.
+
+- `VT_MODEL_SIZE`: `small`(기본)·`base`·`tiny`(빠르지만 낱말을 틀린다)·`medium`·`large-v3`
+- `VT_WHISPER_PROMPT`: 한국어 담화 표지(`네, 여보세요? 그러니까요.` 등)를 `initial_prompt`로 준다.
+  21분 통화 60초 비교에서 **새어나오는 문장 0건**이었고 문장이 매끈해졌다. `tiny`·`base`에서
+  도움이 되고 `small`은 프롬프트 없이도 같은 결과다. 끄려면 `VT_WHISPER_PROMPT=none`.
+- `VT_WHISPER_VAD`: 무음 구간을 걷어낸다(기본 켬). 무음에서 지어내는 출력을 줄인다.
+
+> 정확도가 부족하면 `medium`을 권한다. `small`도 "경민터트" 같은 고유명사는 여전히 틀린다 —
+> 이름·제품명은 편집기에서 고치거나 `VT_LANGUAGE_HINTS`로 보강한다.
+
 | 변수 | 기본값 | 설명 |
 |---|---|---|
 | `VT_BEAM_SIZE` | `5` | 탐색 폭(1이면 빠르지만 반복에 취약) |
@@ -404,7 +426,7 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 |---|---|---|
 | `VT_ENGINE` | `faster-whisper` | `faster-whisper`·`openai-whisper`·`whisper.cpp` |
 | `VT_DEVICE` | `auto` | `auto`·`cpu`·`cuda`·`metal`·`vulkan` |
-| `VT_MODEL_SIZE` | `tiny` | 모델 등급(`tiny`·`base`·`small`·`medium`·`large-v3`) |
+| `VT_MODEL_SIZE` | `small` | 모델 등급(`tiny`·`base`·`small`·`medium`·`large-v3`) |
 | `VT_WHISPER_CPP_BIN` | `whisper-cli` | whisper.cpp 실행 파일 |
 | `VT_WHISPER_CPP_MODEL` | (없음) | whisper.cpp 모델 경로 |
 | `VT_CHUNK_SECONDS` | `300` | 구간 분할 길이(초) |
@@ -424,6 +446,8 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 | `VT_CONDITION_ON_PREVIOUS_TEXT` | `0` | `0`이면 반복 번짐을 끊는다 |
 | `VT_REPEAT_RETRY_RATIO` | `0.5` | 반복 환각 재시도 기준(0이면 끔) |
 | `VT_STRIP_REPEATS` | `1` | 문장 반복 정리 |
+| `VT_WHISPER_VAD` | `1` | 무음 구간을 VAD로 걷어낸다(무음 할루시네이션 감소) |
+| `VT_WHISPER_PROMPT` | (한국어 담화 표지) | `initial_prompt` 맥락 — 비우면 안 씀 |
 | `VT_DIARIZATION` | `embedding` | `embedding`(토큰 불필요)·`pyannote`(무료 HF 토큰) |
 | `VT_HF_TOKEN` | (없음) | pyannote 경로에만 필요. 비우면 자동으로 embedding |
 | `VT_MAX_SPEAKERS` | `8` | 자동 추정 상한 |
