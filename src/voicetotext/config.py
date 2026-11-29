@@ -72,6 +72,11 @@ class Settings:
     # 한 번에 모델에 넣는 글자 수 — 넘으면 나눠 요약하고 합친다.
     # 1.5B급 소형 모델은 6000자에서 JSON 형식을 잃었다(검증에서 실제 발생).
     summarize_chunk_chars: int = _int("VT_SUMMARIZE_CHUNK_CHARS", 2500)
+    # 질문 답변(Issue #17): 답변 모델은 요약 모델과 같은 로컬 경로를 쓴다.
+    # 비우면 요약 모델을 그대로 쓰고, 적으면 그 모델로 바꾼다.
+    ask_model: str = os.environ.get("VT_ASK_MODEL", "")
+    # 한 번에 모델에 주는 근거 문장 수 — 늘리면 작은 모델이 근거를 섞어 쓴다.
+    ask_evidence_limit: int = _int("VT_ASK_EVIDENCE_LIMIT", 5)
     # 노트 연동(Issue #14): Obsidian·Notion이 읽는 Markdown·JSON을 두는 폴더.
     # 비우면 data_dir/notes — Obsidian vault의 하위 폴더를 지정해 바로 볼 수 있다.
     note_export_dir: str = os.environ.get("VT_NOTE_DIR", "")
