@@ -375,6 +375,23 @@ curl -X POST http://127.0.0.1:8000/ask \
 - `limit`(기본 `VT_ASK_EVIDENCE_LIMIT`=5, 최대 12)으로 근거 문장 수를 바꾼다.
 - 상세 검증: `docs/verification-issue-17.md`.
 
+### 회의 중 묻기 (실시간 세션)
+
+#17은 **끝난 기록**에 답한다. `/stream` 세션이 진행 중인 동안에도 같은 방식으로 답한다 —
+마이크를 켜둔 채 `ask` 메시지를 보내면 **토큰이 도착하는 대로** `answer_delta`로 돌아온다.
+
+```js
+ws.send(JSON.stringify({ type: "ask", question: "아까 예산 얼마로 정했지?" }));
+// answer_evidence (근거, 모델 호출 전에) → answer_delta (토큰) → answer_done (최종)
+```
+
+- 근거는 **세션이 확정한 세그먼트**에서 골라 준다(세션은 색인에 아직 안 들어감) — 말하는
+  중인 부분 전사는 근거로 안 들어간다. 근거가 없으면 모델을 부르지 않고 `not_found`.
+- 답변을 만드는 동안에도 오디오 수신·부분 전사가 계속된다(전사가 스레드에 있는 #22가
+  전제). 실측 첫 토큰 1.48초(1.5B 모델), 근거 없는 질문은 0초에 `not_found`.
+- `id`(태스크)로 구분해 여러 질문을 동시에 던져도 섞이지 않는다.
+- 상세 검증: `docs/verification-issue-23.md`.
+
 ## 노트 연동·공유 (Obsidian·Notion)
 
 전사 결과를 노트 도구가 바로 읽는 형식으로 내보내고, 동료에게 읽기 전용 링크로 보낸다.
@@ -458,6 +475,8 @@ ws.onmessage = (e) => {
 - `{"type":"interim", text, session_text}` — 부분 전사문(0.5초 간격 제한)
 - `{"type":"final", segment:{segment_id,start,end,text}, text}` — 발화 확정
 - `{"type":"dropped", chunks}` — 서버가 처리를 따라가지 못해 오래된 오디오를 버렸다(그만큼 텍스트가 빠진다)
+- `{"type":"answer_evidence"|"answer_delta"|"answer_done", id, …}` — 세션 질문. 토큰이 도착하는
+  대로 `answer_delta`로 온다(상세는 아래 "회의 중 묻기")
 - 텍스트 `stop`을 보내면 남은 발화를 확정하고 `{"type":"closed", text}`로 닫는다
 
 전사는 **스레드**에서 돌고 수신은 계속 흐른다 — 전사 중에도 `/health` 같은 다른 요청이 응답한다.
@@ -537,11 +556,13 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 `docs/verification-issue-12.md`(검색·보관함), `docs/verification-issue-13.md`(요약),
 `docs/verification-issue-14.md`(노트 연동·공유), `docs/verification-issue-17.md`(질문),
 `docs/verification-quality-2026-11-29.md`(반복 환각·힌트 누수·보관함 오염),
-`docs/verification-issue-22.md`(실시간 전사 서버 멈춤)에 결과를 남겼다.
+`docs/verification-issue-22.md`(실시간 전사 서버 멈춤),
+`docs/verification-issue-23.md`(회의 중 실시간 질문)에 결과를 남겼다.
 편집기는 실제 Chromium으로 화면까지 확인한다(파형 픽셀 검사, 클릭 → 재생 위치, 되돌리기).
 
 ## 범위
 
 이 단계는 파일 전사(#4), 실시간 마이크(#5), 엔진·장치 선택(#15), 단어 타임스탬프(#7),
 다국어·언어 자동 검출(#8), 화자 구분(#6), 내보내기(#11), 번역(#9), 편집기(#10),
-검색·보관함(#12), 요약(#13), 노트 연동·공유(#14), 전사 기록에 질문하기(#17)를 다룬다.
+검색·보관함(#12), 요약(#13), 노트 연동·공유(#14), 전사 기록에 질문하기(#17),
+회의 중 실시간 LLM 대화(#23)를 다룬다.

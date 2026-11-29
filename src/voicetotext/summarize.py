@@ -510,6 +510,46 @@ class OllamaSummarizer:
             raise SummaryError("요약 모델이 빈 응답을 주었습니다")
         return message
 
+    def stream_generate(self, system: str, prompt: str):
+        """토큰이 나오는 대로 yield 한다(Issue #23 — 회의 중 실시간 질문).
+
+        ``/api/chat``의 ``stream: true``은 JSON 라인(NDJSON)을 주므로,
+        한 줄마다 파싱해 ``message.content``을 꺼낸다.
+        """
+        import json as _json
+
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": prompt},
+            ],
+            "stream": True,
+            "options": {"temperature": 0, "num_predict": self.max_tokens},
+        }
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        request = urllib.request.Request(
+            f"{self.url}/api/chat", data=data,
+            headers={"content-type": "application/json"}, method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:  # noqa: S310 - 로컬 주소만
+                for line in response:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    chunk = _json.loads(line.decode("utf-8"))
+                    content = (chunk.get("message") or {}).get("content")
+                    if content:
+                        yield content
+                    if chunk.get("done"):
+                        break
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            raise SummaryError(
+                f"로컬 답변 모델 스트리밍에 실패했습니다({self.url}, {self.model}): {exc} — "
+                "`ollama serve`가 떠 있는지 확인하세요"
+            ) from exc
+
 
 class LlamaCppSummarizer:
     """직접 띄운 llama.cpp 서버의 OpenAI 호환 경로 — 오픈소스, 무료."""
