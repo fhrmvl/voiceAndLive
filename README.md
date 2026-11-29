@@ -20,7 +20,7 @@
 | 전사 기록 질문 | `POST /jobs/{id}/ask` | 근거 문장만 로컬 LLM에, 근거 없으면 `not_found` (#17) |
 | **회의 중 실시간 질문** | `/stream` 에 `ask` | 토큰이 오자마자 스트리밍, 전사 계속됨 (#23) |
 | 검색·보관함 | `POST /ask` · `GET /` | 보관함에서 전사문 검색 |
-| 요약·할 일 | `POST /jobs/{id}/summarize` | 로컬 LLM, 외부로 안 남 |
+| 요약·할 일 | `POST /jobs/{id}/summarize` (전사 끝나면 자동으로도) | 로컬 LLM, 외부로 안 남 |
 | 노트 연동·공유 | `POST /jobs/{id}/notes` · `share` | Markdown 노트로, 읽기 전용 공유 링크 |
 
 모두 로컬 무료: faster-whisper(CPU/Metal) + Ollama 소형 모델. 유료 API·클라우드 전송 없음.
@@ -84,6 +84,8 @@ curl http://127.0.0.1:8000/jobs/<id>/transcript
 | `GET` | `/editor/{id}` | 브라우저 편집 화면 |
 | `POST` | `/jobs/{id}/summarize` | 로컬 모델로 요약 (요약·주제·결정·할 일·감정) |
 | `GET` | `/jobs/{id}/summary` | 이미 만든 요약 다시 보기 |
+| `POST` | `/recordings/{id}/summarize` | 보관함 기록을 회의 정리로 요약 (이미 있으면 그대로) |
+| `GET` | `/recordings/{id}/summary` | 보관함 기록의 회의 정리 다시 보기 |
 | `POST` | `/jobs/{id}/ask` | 기록 하나에 자연어로 질문 (`{"question": "…"}`) — 답 + 근거 문장 |
 | `POST` | `/ask` | 보관함 전체(또는 `recording`으로 지정한 기록)에 질문 |
 | `GET` | `/recordings` | 보관함 — 전사 기록 목록(최신순) |
@@ -320,6 +322,21 @@ curl -X DELETE http://127.0.0.1:8000/recordings/<id>   # 삭제
 ```bash
 curl -X POST http://127.0.0.1:8000/jobs/<id>/summarize
 curl http://127.0.0.1:8000/jobs/<id>/summary     # 이미 만든 요약
+
+### 전사가 끝나면 자동으로
+
+업로드에 `auto_summary=1`을 붙이면 **전사가 끝나는 순간** 정리를 만든다 —
+요약 버튼을 안 눌러도 `summary.json`이 생긴다(웹 화면의 "전사가 끝나면 회의 정리 자동으로"
+확인란). 모델이 안 뜨거나 실패해도 전사 결과는 `done`이고, 사유는 작업의
+`summary_error`로 남는다.
+
+보관함의 기록도 정리할 수 있다:
+
+curl -X POST http://127.0.0.1:8000/recordings/<id>/summarize   # 만든 적이 없으면 모델로
+
+curl http://127.0.0.1:8000/recordings/<id>/summary             # 만든 정리를 다시 보기
+
+이미 만든 정리가 있으면 모델을 다시 부르지 않고 그대로 돌려준다(모델 호출 0회).
 ```
 
 ```json
@@ -590,6 +607,7 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 `docs/verification-quality-2026-11-29.md`(반복 환각·힌트 누수·보관함 오염),
 `docs/verification-issue-22.md`(실시간 전사 서버 멈춤),
 `docs/verification-issue-23.md`(회의 중 실시간 질문),
+`docs/verification-auto-summary-2026-11-29.md`(전사 끝나면 자동 회의 정리),
 `docs/research-realtime-llm-2026-11-29.md`(실시간 LLM 대화 구현 조사)에 결과를 남겼다.
 편집기는 실제 Chromium으로 화면까지 확인한다(파형 픽셀 검사, 클릭 → 재생 위치, 되돌리기).
 

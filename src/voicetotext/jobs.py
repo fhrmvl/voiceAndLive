@@ -43,6 +43,9 @@ class Job:
     # 편집 화면(Issue #10) — data_dir에 남긴 재생용 오디오. 없으면 None.
     audio_path: str | None = None
     segments_saved_at: float | None = None
+    # 자동 회의 정리 — 전사가 끝나면 바로 만든다(2026-11-29).
+    summary_saved_at: float | None = None
+    summary_error: str = ""
     created_at: float = field(default_factory=time.time)
 
     def as_dict(self, *, include_transcript: bool = True) -> dict:
@@ -56,6 +59,10 @@ class Job:
         }
         if self.error:
             data["error"] = self.error
+        if self.summary_saved_at is not None:
+            data["summary_saved_at"] = self.summary_saved_at
+        if self.summary_error:
+            data["summary_error"] = self.summary_error
         if include_transcript:
             data["transcript"] = self.transcript
             data["words"] = list(self.words)
@@ -280,11 +287,15 @@ def run_job(
     language: str | None = None,
     num_speakers: int | None = None,
     diarize: bool = True,
+    auto_summary: bool = False,
+    summarizer=None,
 ) -> None:
     """업로드 파일 하나를 끝까지 처리한다. 예외는 job.error로 남긴다.
 
     ``language``가 ``None``이면 첫 구간에서 엔진이 언어를 검출하고, 그 언어를
     나머지 구간에도 고정한다(긴 파일에서 구간마다 언어가 튀는 것을 막는다).
+    ``auto_summary``면 전사가 끝나자마자 회의 정리를 만든다 — 실패해도
+    전사 결과는 유효하다(사유만 job.summary_error로).
     """
     workdir = store.job_dir(job_id)
     try:
@@ -366,6 +377,11 @@ def run_job(
             index_job(settings, store.get(job_id))
         except Exception:  # pragma: no cover - 색인은 부가 기능
             logging.getLogger(__name__).warning("기록 색인 실패: %s", job_id, exc_info=True)
+        # 전사가 끝나면 회의 정리를 바로 만든다 — 사용자가 요약 버튼을
+        # 안 눌러도 "회의록"이 자동으로 생긴다. 실패해도 전사 결과는
+        # 유효하므로 완료 상태로 두고 사유만 남긴다.
+        if auto_summary:
+            _auto_summarize(store, settings, job_id, summarizer)
         store.update(job_id, progress=100, state="done")
     except MediaError as exc:
         store.update(job_id, state="failed", error=str(exc))
@@ -374,6 +390,35 @@ def run_job(
     finally:
         store.discard(job_id)
         upload.unlink(missing_ok=True)
+
+
+def _auto_summarize(store: JobStore, settings: Settings, job_id: str, summarizer=None) -> None:
+    """전사 끝나자마자 회의 정리를 만든다. 실패는 기록만 남기고 끝난다.
+
+    요약은 모델이 도는 데 전사보다 오래 걸리므로, 작업 상태는 ``done``으로
+    먼저 끝낸 뒤 요약이 ``summary.json``으로 떨어지면 끝으로 본다 — 사용자가
+    "전사 끝"을 기다리다 요약까지 기다리게 하지 않는다.
+    """
+    import logging
+
+    log = logging.getLogger(__name__)
+    job = store.get(job_id)
+    if job is None or not (job.transcript or "").strip():
+        return
+    try:
+        from .summarize import SummaryError, save_summary, summarize_job
+
+        result = summarize_job(job, settings, summarizer=summarizer)
+        saved_at = save_summary(settings, job_id, result.as_dict())
+        store.update(job_id, summary_saved_at=saved_at)
+        log.info("auto summary saved", extra={"event": "auto_summary", "job": job_id})
+    except SummaryError as exc:
+        # 모델·서버 없음 — 전사에는 영향을 주지 않는다.
+        store.update(job_id, summary_error=str(exc))
+        log.info("auto summary skipped: %s", exc, extra={"event": "auto_summary_skipped", "job": job_id})
+    except Exception as exc:  # 요약 실패가 전사 결과를 실패로 만들지는 않는다
+        store.update(job_id, summary_error=f"{type(exc).__name__}: {exc}")
+        log.warning("auto summary failed", extra={"event": "auto_summary_failed", "error": str(exc)})
 
 
 def _keep_for_editor(store: JobStore, settings: Settings, job_id: str, audio: Path) -> None:
@@ -417,10 +462,13 @@ def run_job_async(
     upload: Path,
     language: str | None = None,
     num_speakers: int | None = None,
+    auto_summary: bool = False,
+    summarizer=None,
 ) -> None:
     thread = threading.Thread(
         target=run_job,
         args=(store, settings, engine, job_id, upload, language, num_speakers),
+        kwargs={"auto_summary": auto_summary, "summarizer": summarizer},
         daemon=True,
     )
     thread.start()
