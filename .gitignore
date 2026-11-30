@@ -6,3 +6,7 @@ __pycache__/
 build/
 dist/
 .evo/config.local.json
+
+# MR 본문 임시 파일
+mr-*-body.md
+mr-main-body.md
