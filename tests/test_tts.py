@@ -226,3 +226,127 @@ def test_tts_rest_rejects_empty_and_oversized():
     client = _live_client(settings)
     assert client.post("/tts", json={"question": "  "}).status_code == 422
     assert client.post("/tts", json={"question": "답" * (tts.DEFAULT_MAX_CHARS + 1)}).status_code == 422
+
+
+# =====================================================================
+# Issue #28 — say 음성이 침묵을 내면 다른 음성을 자동으로 쓴다
+# =====================================================================
+
+_GOOD = b"\x00" * 40_000  # 16kHz WAV 기준: 소리 나는 크기(프로브 임계 위)
+_SILENCE = b"\x00" * 4_800  # 이 기종 실측: 고장 난 say 한국어 음성
+
+
+def _probe_say_fn(results: dict):
+    """주입용 say — 음성별로 준비한 바이트를 돌려준다."""
+
+    def say(text, *, voice):
+        return results[voice]
+
+    return say
+
+
+def test_probe_picks_working_voice(monkeypatch):
+    """AC-1: 첫 음성들이 침묵이면 다음 음성이 실제 소리를 내는 것까지 시도."""
+    results = {"Eddy": _SILENCE, "Sandy": _SILENCE, "Yuna": _GOOD}
+    probe = tts.VoiceProbe(say_fn=_probe_say_fn(results), list_fn=lambda lang: ["Eddy", "Sandy", "Yuna"])
+    assert probe.pick("ko") == "Yuna"
+
+
+def test_probe_skips_when_voice_set(monkeypatch):
+    """AC-2: VT_TTS_VOICE로 지정했다면 탐지에 안 들어간다(그 음성만 쓴다)."""
+    calls = []
+
+    def say(text, *, voice):
+        calls.append(voice)
+        return _GOOD
+
+    monkeypatch.setattr(tts, "synthesize_say", say)
+    monkeypatch.setattr(tts, "_PROBE", tts.VoiceProbe(say_fn=say, list_fn=lambda lang: []))
+    settings = Settings(work_dir="/tmp/voicetotext-test", vad="energy", tts_voice="Eddy")
+    synth = tts.build_tts(settings)
+    data = synth("회의를 시작합니다")
+    assert len(data) == len(_GOOD)
+    assert calls == ["Eddy"]  # Eddy가 침묵이어도 그대로 — 운영자 선택
+
+
+def test_probe_single_probe_cached(monkeypatch):
+    """AC-3: 탐지는 첫 합성에서만 한 번 — 이후 합성은 재탐지 없이 기억된 음성."""
+    results = {"Eddy": _SILENCE, "Yuna": _GOOD}
+    attempts = []
+
+    def say(text, *, voice):
+        attempts.append(voice)
+        return results[voice]
+
+    monkeypatch.setattr(tts, "synthesize_say", say)
+    monkeypatch.setattr(
+        tts, "_PROBE", tts.VoiceProbe(say_fn=say, list_fn=lambda lang: ["Eddy", "Yuna"])
+    )
+    settings = Settings(work_dir="/tmp/voicetotext-test", vad="energy")
+    synth = tts.build_tts(settings)
+    synth("첫 번째")
+    synth("두 번째")
+    synth("세 번째")
+    # 탐지 2회(Eddy→Yuna) + 본문 합성 3회(모두 Yuna)
+    assert attempts == ["Eddy", "Yuna", "Yuna", "Yuna", "Yuna"]
+
+
+def test_probe_all_silence_fails_to_text(monkeypatch):
+    """어떤 음성도 침묵이면 TTSError — 호출 경로가 텍스트 답변을 유지한다."""
+    results = {"Eddy": _SILENCE, "Sandy": _SILENCE}
+    monkeypatch.setattr(tts, "synthesize_say", _probe_say_fn(results))
+    monkeypatch.setattr(
+        tts, "_PROBE", tts.VoiceProbe(say_fn=_probe_say_fn(results), list_fn=lambda lang: ["Eddy", "Sandy"])
+    )
+    settings = Settings(work_dir="/tmp/voicetotext-test", vad="energy")
+    synth = tts.build_tts(settings)
+    try:
+        synth("회의를 시작합니다")
+    except tts.TTSError:
+        pass
+    else:
+        raise AssertionError("침묵 음성만인데 합성이 성공했다")
+
+
+def test_probe_retry_after_fail_ttl(monkeypatch):
+    """탐지 실패는 TTL까지만 — 그 뒤에는 다시 시도한다(음성 새로 설치 시)."""
+    import time as _time
+
+    monkeypatch.setattr(tts, "PROBE_FAIL_TTL_S", 0.01)
+    state = {"voices": ["Eddy"]}  # 처음엔 침묵 음성 Eddy만 "설치"
+    results = {"Eddy": _SILENCE}
+
+    def say(text, *, voice):
+        return results[voice]
+
+    def list_fn(lang):
+        return state["voices"]
+
+    probe = tts.VoiceProbe(say_fn=say, list_fn=list_fn)
+    monkeypatch.setattr(tts, "synthesize_say", say)  # CI(Linux)에는 say가 없다
+    monkeypatch.setattr(tts, "_PROBE", probe)
+    settings = Settings(work_dir="/tmp/voicetotext-test", vad="energy")
+    synth = tts.build_tts(settings)
+    try:
+        synth("회의를 시작합니다")
+    except tts.TTSError:
+        pass
+    else:
+        raise AssertionError("첫 탐지가 실패해야 한다")
+    # TTL 안의 재시도는 바로 실패(재탐지 없음)
+    try:
+        synth("회의를 시작합니다")
+    except tts.TTSError:
+        pass
+    else:
+        raise AssertionError("TTL 안인데 재탐지됐다")
+    _time.sleep(0.02)  # TTL 만료 + Yuna가 "설치된" 셈
+    state["voices"] = ["Eddy", "Yuna"]
+    results["Yuna"] = _GOOD
+    assert synth("회의를 시작합니다")
+
+
+def test_lang_from_text():
+    assert tts._lang_from_text("회의를 시작합니다") == "ko"
+    assert tts._lang_from_text("Hello there") == "en"
+    assert tts._lang_from_text("budget 1.2억") == "ko"  # 한글 섞이면 ko
