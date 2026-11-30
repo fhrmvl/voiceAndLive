@@ -153,6 +153,13 @@ class Settings:
     repeat_retry_ratio: float = field(
         default_factory=partial(_float, "VT_REPEAT_RETRY_RATIO", 0.5)
     )
+    # 발화 약한 고유명사 구제(Issue #26) — 후보 창을 힌트로 재전사할 때.
+    # 꺼두면 ``VT_NAME_RESCUE=0``.
+    name_rescue: bool = field(default_factory=partial(_flag_true, "VT_NAME_RESCUE", True))
+    # 구제 재전사 창 수 상한(전사 시간 대가 제한, Issue #26 AC-2).
+    name_rescue_max_windows: int = field(
+        default_factory=partial(_int, "VT_NAME_RESCUE_MAX_WINDOWS", 6)
+    )
     # 무음 구간을 VAD로 걷어내고 전사한다(기본 참).
     # 실측: 같은 60초 구간에서 VAD를 켜면 "먹었냐"가 "먹었냐"로 남고 어중간한
     # 조각("...두 분들이" → "...부분들이")이 줄었다. 무음이 긴 통화 녹음에서
