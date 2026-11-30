@@ -20,6 +20,8 @@ from .media import MediaError, cut_chunk, extract_audio, plan_chunks, probe_dura
 from .repeats import clean_repeats, looks_hallucinated
 from .words import clamp_words, refine_words, shift_words, transcribe_words
 
+log = logging.getLogger(__name__)
+
 
 @dataclass
 class Job:
@@ -266,6 +268,74 @@ def _retry_strict(engine, chunk_path, language) -> tuple[list[dict] | None, obje
     return (words if retry.words_supported else None), retry
 
 
+def rescue_hotwords(
+    engine,
+    audio: Path,
+    workdir: Path,
+    words: list[dict],
+    settings: Settings,
+    language: str | None = None,
+) -> list[dict]:
+    """오인식된 고유명사 후보의 짧은 창을 힌트로 재전사해 원 표기를 붙인다(Issue #26).
+
+    후보가 없으면 그대로 돌려준다(엔진 호출 0). 재전사 창이 원 표기를 안 주면
+    그 창은 기존 출력을 유지한다 — 구제가 망설여도 전사는 안 망가진다.
+    """
+    from .hotwords import get_hotwords
+    from .language import ChunkResult
+    from .media import cut_chunk
+    from .rescue import find_rescue_windows
+    from .words import transcribe_words
+
+    if not getattr(settings, "name_rescue", False):
+        return words
+    try:
+        hotwords = get_hotwords(_hotword_file(settings))
+    except Exception:
+        return words
+    if not hotwords or not words:
+        return words
+
+    windows = find_rescue_windows(
+        words, hotwords, max_windows=getattr(settings, "name_rescue_max_windows", 6)
+    )
+    if not windows:
+        return words
+
+    out = list(words)
+    covered: list[tuple[int, int]] = []
+    for index, window in enumerate(windows):
+        if any(s <= window["start"] <= e for s, e in covered):
+            continue
+        start, end = window["start"], window["end"]
+        hotword = window["hotword"]
+        length = window["end_time"] - window["start_time"] + 0.5
+        chunk_path = workdir / f"rescue-{index:02d}.wav"
+        try:
+            cut_chunk(audio, chunk_path, window["start_time"], length, settings.sample_rate)
+            window_words, result = transcribe_words(engine, chunk_path, language, hotword)
+        except Exception as exc:  # 구제 실패는 전체 전사에 영향 없다
+            log.warning("name rescue window failed", extra={"event": "name_rescue_failed", "error": str(exc)})
+            continue
+        finally:
+            chunk_path.unlink(missing_ok=True)
+        if result is None or not window_words:
+            continue
+        new_text = " ".join(w["word"] for w in window_words)
+        if hotword not in new_text:
+            continue
+        # 재전사 결과가 창 길이를 벗어나면(발화가 창 밖까지 이어진 경우) 붙이지 않는다.
+        if len(window_words) > (end - start + 1) + 2:
+            continue
+        offset = window["start_time"] - out[start]["start"]
+        for item in window_words[: end - start + 1]:
+            item["start"] = round(max(item["start"] + offset, 0.0), 3)
+            item["end"] = round(item["end"] + offset, 3)
+        out[start : end + 1] = window_words[: end - start + 1]
+        covered.append((start, end))
+    return out
+
+
 def _finish_speakers(
     store: JobStore,
     settings: Settings,
@@ -390,9 +460,20 @@ def run_job(
             # 발화가 없거나 엔진이 언어를 못 준 경우 — 요청 언어가 있으면 그것을 쓴다.
             store.update(job_id, language=pinned)
 
+        # 발화 약한 사전 낱말을 짧은 창 재전사로 구제한다(Issue #26).
+        # 실패해도 기존 전사는 그대로 — 구제는 강화이지 필수 경로가 아니다.
+        words = rescue_hotwords(engine, audio, workdir, words, settings, pinned)
+
+        # 구제는 words를 바꾼다 — 전사문도 같은 words에서 다시 만든다.
+        # (단어 시각을 안 주는 엔진은 words가 비어 parts만 있다.)
+        if words:
+            transcript = " ".join(w["word"] for w in words)
+        else:
+            transcript = " ".join(parts)
+
         store.update(
             job_id,
-            transcript=clean_transcript(" ".join(parts).strip(), settings),
+            transcript=clean_transcript(transcript.strip(), settings),
             words=clamp_words(words, duration),
             progress=98,
         )
