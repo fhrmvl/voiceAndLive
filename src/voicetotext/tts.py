@@ -266,13 +266,77 @@ def build_tts(settings):
 
 
 def store_audio(settings, data: bytes) -> str:
-    """합성 WAV를 보관함에 두고 그 경로의 URL을 돌려준다(AC-1).
+    """합성 WAV를 보관함에 두고 그 경로의 URL을 돌려준다(#27 AC-1).
 
     data_dir/tts/<id>.wav — data_dir은 work_dir과 달리 지우지 않는 보관함
-    (편집본·공유 파일과 같은 장소).
+    (편집본·공유 파일과 같은 장소). #29에서 그 반대의 관리가 들어왔다:
+    보관함 안 TTS 파일만 파일 수(``tts_max_files``)·용량(``tts_max_mb``)
+    상한 안에서 오래된 것부터 정리한다.
+
+    방금 저장한 파일은 정리 대상에서 뺀다(AC-2) — URL을 돌려주면 그 파일을
+    지워두는 일은 없어야 한다. 삭제 실패는 합성을 막지 않는다(AC-3): TTS는
+    보조 경로다.
     """
     folder = Path(settings.data_dir) / "tts"
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{uuid.uuid4().hex}.wav"
     path.write_bytes(data)
+    _prune(folder, keep=path, max_files=getattr(settings, "tts_max_files", 0) or 0,
+           max_bytes=int((getattr(settings, "tts_max_mb", 0.0) or 0.0) * 1_048_576))
     return f"/files/tts/{path.name}"
+
+
+def _prune(folder: Path, *, keep: Path | None, max_files: int, max_bytes: int) -> None:
+    """TTS 보관함에서 오래된 WAV를 지워 상한 아래로 맞춘다(#29 AC-1).
+
+    최신순으로 ``keep``(방금 쓴 파일, AC-2)과 상한 분을 남기고 나머지부터
+    지운다. 어떤 파일이든 지우기 실패하면 그 파일을 **건너뛰고** 계속한다
+    (AC-3): 보관함 정리가 합성을 멈추게 해선 안 된다.
+    """
+    if max_files <= 0 and max_bytes <= 0:
+        return
+    try:
+        files = [
+            p
+            for p in folder.glob("*.wav")
+            if p.is_file() and p != keep
+        ]
+        files.sort(key=lambda p: (p.stat().st_mtime if p.exists() else 0.0), reverse=True)
+    except OSError:
+        return
+    if not files:
+        return
+
+    def _sizes(paths):
+        total = 0
+        for p in paths:
+            try:
+                total += p.stat().st_size
+            except OSError:
+                continue
+        return total
+
+    def _would_exceed(p):
+        if max_files and len(kept) + 1 > max_files:
+            return True
+        if max_bytes:
+            try:
+                size = p.stat().st_size
+            except OSError:
+                size = 0
+            return _sizes(kept) + size > max_bytes
+        return False
+
+    try:
+        kept: list[Path] = [keep] if keep is not None and keep.exists() else []
+        for p in files:
+            if _would_exceed(p):
+                try:
+                    p.unlink()
+                except OSError:
+                    continue  # AC-3: 지울 수 없으면 남겨 둔다 — 합성은 이미 성공
+            else:
+                kept.append(p)
+    except OSError:
+        # AC-3: 정리 과정 어디에서든 실패해도 합성(이미 완료)은 살린다.
+        pass

@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 from fastapi.testclient import TestClient
 
@@ -350,3 +351,95 @@ def test_lang_from_text():
     assert tts._lang_from_text("회의를 시작합니다") == "ko"
     assert tts._lang_from_text("Hello there") == "en"
     assert tts._lang_from_text("budget 1.2억") == "ko"  # 한글 섞이면 ko
+
+
+# =====================================================================
+# Issue #29 — TTS 보관함 상한: 오래된 것부터 정리
+# =====================================================================
+
+
+def _seed(folder, names, size=100):
+    """보관함에 mtime이 이름 순(오래됨→최신)인 WAV를 넣는다."""
+    import os
+
+    folder.mkdir(parents=True, exist_ok=True)
+    for i, name in enumerate(names):
+        p = folder / f"{name}.wav"
+        p.write_bytes(b"\x00" * size)
+        ts = 1_700_000_000 + i  # 이름 순 = 오래된 순
+        os.utime(p, (ts, ts))
+
+
+def test_prune_keeps_newest_under_max_files(tmp_path):
+    """AC-1: 파일 수 상한 초과면 가장 오래된 것부터 정리돼 상한 안에 들어온다."""
+    settings = Settings(work_dir=str(tmp_path), data_dir=str(tmp_path), tts_max_files=3, tts_max_mb=0)
+    folder = Path(settings.data_dir) / "tts"
+    _seed(folder, ["old1", "old2", "old3", "old4"])
+    url = tts.store_audio(settings, b"\x00" * 10)
+    name = url.rsplit("/", 1)[1]
+    # 최신 2개(old3, old4) + 방금 쓴 새 파일 = 3개, old1·old2는 정리
+    files = sorted(p.name for p in folder.glob("*.wav"))
+    assert "old1.wav" not in files and "old2.wav" not in files
+    assert "old3.wav" in files and "old4.wav" in files
+    assert name in files and len(files) == 3
+
+
+def test_prune_respects_max_mb(tmp_path):
+    """AC-1: 용량 상한 초과면 오래된 것부터 정리돼 용량 아래로 들어온다."""
+    # 0.001 MiB ≈ 1048바이트 — 500바이트 파일 두 개만 남기면 초과
+    settings = Settings(work_dir=str(tmp_path), data_dir=str(tmp_path), tts_max_files=0, tts_max_mb=0.001)
+    folder = Path(settings.data_dir) / "tts"
+    _seed(folder, ["old1", "old2", "old3"], size=500)
+    url = tts.store_audio(settings, b"\x00" * 500)
+    files = sorted(p.name for p in folder.glob("*.wav"))
+    # 최신(old3) + 방금 쓴 것 = 2개, 오래된 old1·old2는 정리
+    assert "old1.wav" not in files and "old2.wav" not in files
+    assert url.rsplit("/", 1)[1] in files
+    total = sum(p.stat().st_size for p in folder.glob("*.wav"))
+    assert total <= 1048
+
+
+def test_prune_never_deletes_current_file(tmp_path):
+    """AC-2: 방금 합성한 파일은 상한을 초과해도 지우지 않는다."""
+    settings = Settings(work_dir=str(tmp_path), data_dir=str(tmp_path), tts_max_files=2, tts_max_mb=0)
+    folder = Path(settings.data_dir) / "tts"
+    _seed(folder, ["old1", "old2", "old3"])
+    url = tts.store_audio(settings, b"\x00" * 10)
+    name = url.rsplit("/", 1)[1]
+    # 방금 쓴 것 + 최신 1개 = 2개, old1·old2는 정리, old3은 최신이라 유지
+    files = set(p.name for p in folder.glob("*.wav"))
+    assert name in files and "old3.wav" in files
+    assert "old1.wav" not in files and "old2.wav" not in files
+
+
+def test_prune_delete_failure_keeps_synth(tmp_path, monkeypatch):
+    """AC-3: 삭제 실패해도 store_audio는 URL을 돌려준다."""
+    settings = Settings(work_dir=str(tmp_path), data_dir=str(tmp_path), tts_max_files=1, tts_max_mb=0)
+    url = tts.store_audio(settings, b"\x00" * 10)
+    folder = Path(settings.data_dir) / "tts"
+    _seed(folder, ["old1", "old2"])
+
+    import pathlib
+
+    real_unlink = pathlib.Path.unlink
+
+    def boom(self):
+        if self.name.startswith("old"):
+            raise OSError("삭제 실패(읽기 전용)")
+        return real_unlink(self)
+
+    monkeypatch.setattr(pathlib.Path, "unlink", boom)
+    url2 = tts.store_audio(settings, b"\x00" * 10)  # 예외가 안 전파돼야
+    assert url2.startswith("/files/tts/")
+    name2 = url2.rsplit("/", 1)[1]
+    assert (folder / name2).exists()  # 새 파일은 정상 저장
+
+
+def test_prune_disabled_when_zero(tmp_path):
+    """상한 0이면 정리하지 않는다(기존 동작)."""
+    settings = Settings(work_dir=str(tmp_path), data_dir=str(tmp_path), tts_max_files=0, tts_max_mb=0)
+    folder = Path(settings.data_dir) / "tts"
+    tts.store_audio(settings, b"\x00" * 10)
+    _seed(folder, ["old1", "old2", "old3"])
+    tts.store_audio(settings, b"\x00" * 10)
+    assert len(list(folder.glob("*.wav"))) == 5
