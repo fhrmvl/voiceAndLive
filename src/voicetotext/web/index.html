@@ -18,10 +18,17 @@
   .row > div { flex: 1 1 160px; }
   select, input[type=number] { width: 100%; padding: 7px 8px; border: 1px solid var(--line);
     border-radius: 8px; background: transparent; color: inherit; font: inherit; margin-bottom: 16px; }
+  label.check { display: flex; gap: 8px; align-items: center; font-weight: 400; margin: 0 0 16px; color: #888; }
+  label.check input { width: auto; }
   button { font: inherit; padding: 9px 18px; border-radius: 9px; border: 1px solid var(--accent);
     background: var(--accent); color: #fff; cursor: pointer; }
   button:disabled { opacity: .55; cursor: default; }
   #status { margin-top: 20px; min-height: 24px; }
+  .summary-box { margin-top: 18px; border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
+  .summary-box h2 { margin: 0 0 8px; font-size: 16px; }
+  .summary-box dl { margin: 0; display: grid; grid-template-columns: 84px 1fr; gap: 4px 10px; }
+  .summary-box dt { color: #888; font-size: 13px; }
+  .summary-box dd { margin: 0; }
   progress { width: 100%; height: 8px; margin-top: 8px; }
   .link { display: inline-block; margin-top: 10px; color: var(--accent); }
   .note { color: #888; font-size: 13px; margin-top: 24px; }
@@ -51,6 +58,8 @@
         <input id="num_speakers" name="num_speakers" type="number" min="1" max="8" placeholder="자동">
       </div>
     </div>
+    <label class="check"><input id="auto_summary" name="auto_summary" type="checkbox" checked>
+      전사가 끝나면 회의 정리를 자동으로 만들기(로컬 모델)</label>
     <button id="submit" type="submit">전사 시작</button>
   </form>
 
@@ -75,6 +84,39 @@ function say(text, link) {
   }
 }
 
+// 전사가 끝나면 회의 정리를 바로 보여 준다 — 만들면까지 잠깐 기다린다.
+function showSummary(jobId, triesLeft = 15) {
+  fetch(`/jobs/${jobId}/summary`).then(async (res) => {
+    if (res.status === 404 && triesLeft > 0) {
+      status.append(document.createElement('br'));
+      status.append(document.createTextNode('회의 정리를 만드는 중… (로컬 모델)'));
+      setTimeout(() => showSummary(jobId, triesLeft - 1), 1000);
+      return;
+    }
+    if (!res.ok) return;
+    const body = await res.json();
+    const box = document.createElement('div');
+    box.className = 'summary-box';
+    box.append(Object.assign(document.createElement('h2'), { textContent: '회의 정리' }));
+    const dl = document.createElement('dl');
+    const rows = [
+      ['요약', body.summary || '—'],
+      ['주제', (body.topics || []).join(', ') || '—'],
+      ['결정', (body.decisions || []).join(' · ') || '—'],
+      ['할 일', (body.todos || []).map((t) => (t && t.text) ? t.text : t).join(' · ') || '—'],
+      ['분위기', body.sentiment || '—'],
+    ];
+    for (const [dt, dd] of rows) {
+      dl.append(
+        Object.assign(document.createElement('dt'), { textContent: dt }),
+        Object.assign(document.createElement('dd'), { textContent: dd }),
+      );
+    }
+    box.append(dl);
+    status.append(box);
+  }).catch(() => {});
+}
+
 form.addEventListener('submit', async (event) => {
   event.preventDefault();
   const file = document.getElementById('file').files[0];
@@ -85,6 +127,7 @@ form.addEventListener('submit', async (event) => {
   const speakers = document.getElementById('num_speakers').value;
   if (language) data.append('language', language);
   if (speakers) data.append('num_speakers', speakers);
+  if (document.getElementById('auto_summary').checked) data.append('auto_summary', '1');
 
   submit.disabled = true;
   say('올리는 중…');
@@ -110,6 +153,7 @@ form.addEventListener('submit', async (event) => {
     if (info.state === 'done') {
       say('전사가 끝났습니다.', `/editor/${job.id}`);
       submit.disabled = false;
+      if (data.get('auto_summary')) showSummary(job.id);
       return;
     }
     if (info.state === 'failed') {

@@ -15,12 +15,17 @@
   a { color: var(--accent); text-decoration: none; }
   main { padding: 18px 20px 60px; max-width: 980px; }
   form.search { display: flex; gap: 8px; margin-bottom: 18px; }
-  input[type=search] { flex: 1; padding: 9px 12px; font: inherit; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: inherit; }
-  button { padding: 8px 13px; font: inherit; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: inherit; cursor: pointer; }
+  /* min-width:0 — flex 항목의 기본 최소 폭은 내용 폭이라, 좁은 화면에서
+     입력창이 넘친다. */
+  input[type=search] { flex: 1 1 auto; min-width: 0; padding: 9px 12px; font: inherit; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: inherit; }
+  /* 버튼은 줄지도, 글자가 세로로 쪼개지지도 않는다("찾기" → "찾/기" 방지). */
+  button { flex: 0 0 auto; white-space: nowrap; padding: 8px 13px; font: inherit; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: inherit; cursor: pointer; }
   button:hover { border-color: var(--accent); color: var(--accent); }
-  .row { display: flex; gap: 12px; align-items: baseline; padding: 11px 2px; border-bottom: 1px solid var(--line); }
-  .row .meta { color: var(--dim); font-size: 13px; white-space: nowrap; }
-  .row .name { flex: 1; font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
+  /* flex-wrap — 좁은 화면에서 날짜·길이가 다음 줄로 내려가고 파일 이름이
+     폭 0으로 찌그러지지 않는다. 예전에는 이름이 사라져 아무것도 누를 수 없었다. */
+  .row { display: flex; flex-wrap: wrap; gap: 2px 12px; align-items: baseline; padding: 11px 2px; border-bottom: 1px solid var(--line); }
+  .row .meta { flex: 0 1 auto; min-width: 0; color: var(--dim); font-size: 13px; white-space: nowrap; }
+  .row .name { flex: 1 1 12rem; min-width: 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .hit { padding: 10px 2px; border-bottom: 1px solid var(--line); }
   .hit .where { color: var(--dim); font-size: 13px; }
   .hit .text { margin-top: 2px; }
@@ -28,7 +33,23 @@
   .empty { color: var(--dim); padding: 22px 0; }
   .del { color: var(--dim); }
   .del:hover { color: #dc2626; border-color: #dc2626; }
+  .sum { color: var(--dim); }
+  .sum:hover { color: var(--accent); border-color: var(--accent); }
   .count { color: var(--dim); font-size: 13px; }
+  .sum-modal { border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin: 14px 0; }
+  .sum-modal h3 { margin: 0 0 8px; font-size: 15px; }
+  .sum-modal dl { margin: 0; display: grid; grid-template-columns: 72px 1fr; gap: 4px 10px; }
+  .sum-modal dt { color: var(--dim); font-size: 13px; }
+  .sum-modal dd { margin: 0; }
+  /* 휴대폰 세로(≤520px): 이름이 한 줄을 다 쓰고, 날짜·길이는 다음 줄에서 지우기와
+     나란히 놓인다. */
+  @media (max-width: 520px) {
+    header { padding: 12px 14px; }
+    main { padding: 14px 14px 48px; }
+    .row .name { flex-basis: 100%; }
+    .row .meta { flex: 1 1 auto; white-space: normal; font-size: 12px; }
+    .row .del { margin-left: auto; }
+  }
 </style>
 </head>
 <body>
@@ -44,12 +65,15 @@
     <button type="submit">찾기</button>
   </form>
   <div id="out" aria-live="polite"></div>
+  <p id="more-wrap" hidden><button id="more" type="button">더 보기</button></p>
 </main>
 <script>
 const el = {
   q: document.getElementById('q'),
   out: document.getElementById('out'),
   count: document.getElementById('count'),
+  moreWrap: document.getElementById('more-wrap'),
+  more: document.getElementById('more'),
 };
 
 function clock(seconds) {
@@ -78,15 +102,27 @@ function markIt(text, spans) {
   return node;
 }
 
-async function loadList() {
-  const res = await fetch('/recordings?limit=50');
+// 한 번에 받는 건수와 지금까지 화면에 놓인 건수 — "더 보기"가 이어 받는 위치다.
+const PAGE = 50;
+let shown = 0;
+
+async function loadList(append = false) {
+  // offset으로 이어 받는다 — 예전에는 첫 50건만 보여 51번째부터는 화면에서 볼 수 없었다.
+  const res = await fetch(`/recordings?limit=${PAGE}&offset=${append ? shown : 0}`);
   const body = await res.json();
   el.count.textContent = body.total ? `${body.total}건` : '';
+  if (!append) {
+    el.out.replaceChildren();
+    shown = 0;
+  }
   if (!body.items.length) {
-    el.out.replaceChildren(Object.assign(document.createElement('p'), {
-      className: 'empty',
-      textContent: '아직 보관한 전사가 없습니다. 위에서 파일을 전사하면 여기에 쌓입니다.',
-    }));
+    if (!append) {
+      el.out.replaceChildren(Object.assign(document.createElement('p'), {
+        className: 'empty',
+        textContent: '아직 보관한 전사가 없습니다. 위에서 파일을 전사하면 여기에 쌓입니다.',
+      }));
+    }
+    el.moreWrap.hidden = true;
     return;
   }
   const frag = document.createDocumentFragment();
@@ -113,10 +149,19 @@ async function loadList() {
     del.textContent = '지우기';
     del.addEventListener('click', () => remove(item.id, item.filename));
 
-    row.append(name, meta, del);
+    const sum = document.createElement('button');
+    sum.className = 'sum';
+    sum.type = 'button';
+    sum.textContent = '회의 정리';
+    sum.title = '이 기록을 로컬 모델로 회의 정리(요약·결정·할 일)로 만든다';
+    sum.addEventListener('click', () => summarize(item.id, item.filename, sum));
+
+    row.append(name, meta, sum, del);
     frag.append(row);
   }
-  el.out.replaceChildren(frag);
+  el.out.append(frag);
+  shown += body.items.length;
+  el.moreWrap.hidden = shown >= body.total;
 }
 
 async function remove(id, filename) {
@@ -129,10 +174,56 @@ async function remove(id, filename) {
   await run();
 }
 
+// 회의 정리 — 로컬 모델이 도는 동안(수 초) 버튼이 기다리는 표시가 된다.
+async function summarize(id, filename, button) {
+  const original = button.textContent;
+  button.disabled = true;
+  button.textContent = '정리하는 중…';
+  let res;
+  try {
+    res = await fetch(`/recordings/${id}/summarize`, { method: 'POST' });
+  } catch (error) {
+    alert('정리를 만들 수 없습니다: ' + error.message);
+    button.disabled = false;
+    button.textContent = original;
+    return;
+  }
+  button.disabled = false;
+  button.textContent = original;
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    alert(body.detail || '정리를 만들지 못했습니다.');
+    return;
+  }
+  const body = await res.json();
+  const box = document.createElement('div');
+  box.className = 'sum-modal';
+  const title = document.createElement('h3');
+  title.textContent = `회의 정리 — ${filename}`;
+  const dl = document.createElement('dl');
+  const rows = [
+    ['요약', body.summary || '—'],
+    ['주제', (body.topics || []).join(', ') || '—'],
+    ['결정', (body.decisions || []).join(' · ') || '—'],
+    ['할 일', (body.todos || []).map((t) => (t && t.text) ? t.text : t).join(' · ') || '—'],
+    ['분위기', body.sentiment || '—'],
+  ];
+  for (const [dt, dd] of rows) {
+    dl.append(
+      Object.assign(document.createElement('dt'), { textContent: dt }),
+      Object.assign(document.createElement('dd'), { textContent: dd }),
+    );
+  }
+  box.append(title, dl);
+  el.out.prepend(box);
+  box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
 async function runSearch(query) {
   const res = await fetch(`/search?q=${encodeURIComponent(query)}&limit=50`);
   const body = await res.json();
   el.count.textContent = body.total ? `${body.total}곳` : '';
+  el.moreWrap.hidden = true;  // 검색 결과는 한 번에 보여 준다(이어 받기는 목록 전용).
   if (!body.items.length) {
     el.out.replaceChildren(Object.assign(document.createElement('p'), {
       className: 'empty',
@@ -163,8 +254,10 @@ async function runSearch(query) {
 
 async function run() {
   const query = el.q.value.trim();
-  return query ? runSearch(query) : loadList();
+  return query ? runSearch(query) : loadList(false);
 }
+
+el.more.addEventListener('click', () => loadList(true));
 
 document.getElementById('search-form').addEventListener('submit', (event) => {
   event.preventDefault();

@@ -56,10 +56,18 @@ class FasterWhisperEngine:
         device: str = "auto",
         download_root: str = "",
         hint: str | None = None,
+        beam_size: int = 5,
+        condition_on_previous_text: bool = False,
+        vad_filter: bool = True,
+        prompt: str = "",
     ) -> None:
         self._model_size = model_size
         self._download_root = download_root
         self.hint = hint
+        self.beam_size = max(1, int(beam_size))
+        self.condition_on_previous_text = condition_on_previous_text
+        self.vad_filter = vad_filter
+        self.prompt = prompt or ""
         self.requested_device = device
         self.device, self.device_reason = resolve_device(device, self.name)
         self._model = None
@@ -106,22 +114,41 @@ class FasterWhisperEngine:
         return self.transcribe_chunk(wav_path).words
 
     def transcribe_chunk(
-        self, wav_path: Path, language: str | None = None, hint: str | None = None
+        self,
+        wav_path: Path,
+        language: str | None = None,
+        hint: str | None = None,
+        *,
+        strict: bool = False,
     ) -> ChunkResult:
         """단어 시각과 언어를 한 번의 호출로 받는다(Issue #7·#8).
 
         ``language=None``이면 faster-whisper가 언어를 스스로 검출하고, 지정하면
         검출을 건너뛰고 그 언어로 전사한다(AC-2). ``hint``는 코드 스위칭 표기를
         살리는 어휘 힌트다(AC-3) — ``""``이면 힌트 없이 전사한다.
+
+        ``strict=True``는 반복 혈상이 나온 구간을 다시 전사할 때 쓴다 — 어휘 힌트를
+        빼고 반복·무음 감지 임계값을 엄하게 둔다(실사용에서 힌트가 반복 고리가 됐다).
         """
         model = self._load()
         options = {
             "language": language,
-            "vad_filter": False,
-            "beam_size": 1,
+            # 무음 구간을 걷어낸다 — 무음에서 지어내는 출력을 막는다.
+            "vad_filter": self.vad_filter,
+            "beam_size": self.beam_size,
             "word_timestamps": True,
+            # 앞 구간 문맥을 물려받지 않는다 — 한 번 미끄러지면 같은 말을 되풀이한다.
+            "condition_on_previous_text": (False if strict else self.condition_on_previous_text),
         }
-        effective = self.hint if hint is None else hint
+        if self.prompt and language in (None, "ko", "korean"):
+            # 한국어 담화 맥락 — 구두점·문장 경계가 살아난다(내용어는 넣지 않는다).
+            options["initial_prompt"] = self.prompt
+        if strict:
+            # 반복 출력은 압축률·무음 확률로 걸러낸다(faster-whisper 기본 임계값).
+            options["compression_ratio_threshold"] = 2.2
+            options["no_speech_threshold"] = 0.6
+            options["temperature"] = [0.0, 0.2, 0.4, 0.6, 0.8]
+        effective = "" if strict else (self.hint if hint is None else hint)
         if effective:
             # 코드 스위칭 표기 유지(Issue #8 AC-3) — 무료·로컬 어휘 힌트.
             options["hotwords"] = effective
@@ -319,7 +346,14 @@ def build_engine(settings: Settings, factories: dict | None = None) -> Engine:
     """
     factories = factories or {
         "faster-whisper": lambda: FasterWhisperEngine(
-            settings.model_size, settings.device, settings.download_root, _hint(settings)
+            settings.model_size,
+            settings.device,
+            settings.download_root,
+            _hint(settings),
+            beam_size=settings.whisper_beam_size,
+            condition_on_previous_text=settings.whisper_condition_on_previous_text,
+            vad_filter=settings.whisper_vad_filter,
+            prompt=settings.whisper_prompt,
         ),
         "openai-whisper": lambda: OpenAIWhisperEngine(
             settings.model_size, settings.device, settings.download_root, _hint(settings)

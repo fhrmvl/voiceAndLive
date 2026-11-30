@@ -6,6 +6,38 @@
 **처음 쓰는 사람은 [사용 안내서](docs/guide.md)부터** 보세요(설치→첫 전사→기능별 사용법→문제해결).
 이 문서는 API·환경변수 레퍼런스다.
 
+## 한 문장으로
+
+마이크·음성 파일을 이 컴퓨터 안에서 전사하고, 그 결과에 **말/글로 질문해** 근거를 붙여 답까지
+주는 로컬 음성전사 도구. 오디오는 이 컴퓨터 밖으로 나가지 않는다.
+
+## 주요 기능
+
+| 기능 | 사용 방법 | 메모 |
+|---|---|---|
+| 파일 전사 | `POST /jobs` (업로드) | 진행률·분할·언어 지정, 결과 JSON·텍스트·SRT |
+| 실시간 전사 | `WS /stream` | 침묵으로 발화 끊기, `final`/`interim` 프레임, 연결 끊겨도 이어줌 |
+| 전사 기록 질문 | `POST /jobs/{id}/ask` | 근거 문장만 로컬 LLM에, 근거 없으면 `not_found` (#17) |
+| **회의 중 실시간 질문** | `/stream` 에 `ask` | 토큰이 오자마자 스트리밍, 전사 계속됨 (#23) |
+| 검색·보관함 | `POST /ask` · `GET /` | 보관함에서 전사문 검색 |
+| 요약·할 일 | `POST /jobs/{id}/summarize` (전사 끝나면 자동으로도) | 로컬 LLM, 외부로 안 남 |
+| 노트 연동·공유 | `POST /jobs/{id}/notes` · `share` | Markdown 노트로, 읽기 전용 공유 링크 |
+
+모두 로컬 무료: faster-whisper(CPU/Metal) + Ollama 소형 모델. 유료 API·클라우드 전송 없음.
+
+## 30초 시작
+
+```bash
+brew install ffmpeg                          # 한 번만
+python3.11 -m venv .venv && .venv/bin/pip install -e '.[whisper,vad,dev]'
+.venv/bin/uvicorn voicetotext.main:app --host 127.0.0.1 --port 8000
+# 브라우저 http://127.0.0.1:8000/ → 파일을 올려 전사
+# (질문·요약은 Ollama 가 필요: ollama serve + qwen2.5:1.5b-instruct)
+```
+
+웹 화면이 있으면(기본) 브라우저에서 전사·검색·질문까지 할 수 있습니다. API를 직접 쓸 때는
+아래 레퍼런스를, 문제가 생기면 [안내서 9장](docs/guide.md)을 보세요.
+
 ## 요구 사항
 
 - Python 3.11
@@ -52,6 +84,10 @@ curl http://127.0.0.1:8000/jobs/<id>/transcript
 | `GET` | `/editor/{id}` | 브라우저 편집 화면 |
 | `POST` | `/jobs/{id}/summarize` | 로컬 모델로 요약 (요약·주제·결정·할 일·감정) |
 | `GET` | `/jobs/{id}/summary` | 이미 만든 요약 다시 보기 |
+| `POST` | `/recordings/{id}/summarize` | 보관함 기록을 회의 정리로 요약 (이미 있으면 그대로) |
+| `GET` | `/recordings/{id}/summary` | 보관함 기록의 회의 정리 다시 보기 |
+| `POST` | `/jobs/{id}/ask` | 기록 하나에 자연어로 질문 (`{"question": "…"}`) — 답 + 근거 문장 |
+| `POST` | `/ask` | 보관함 전체(또는 `recording`으로 지정한 기록)에 질문 |
 | `GET` | `/recordings` | 보관함 — 전사 기록 목록(최신순) |
 | `GET` | `/recordings/{id}` | 기록 하나의 메타정보 |
 | `DELETE` | `/recordings/{id}` | 기록 삭제 (목록·검색에서도 사라짐) |
@@ -90,17 +126,67 @@ curl http://127.0.0.1:8000/jobs/<id>/transcript
 ### 코드 스위칭 표기 유지
 
 Whisper는 한국어 문장 속 영어 단어를 한글 음차로 바꾸는 일이 잦다(`zoom` → `중`). 어휘 힌트
-(`hotwords`)를 넣으면 원 표기가 살아나지만, 한국어만 이어지는 발화에서는 결과가 어휘 목록으로
-변질될 수 있다. 그래서 기본 정책(`auto`)은 **힌트를 붙여 전사하고, 결과가 힌트 단어로 뒤덮였을
-때만 힌트 없이 한 번 더** 돌려 나은 쪽을 쓴다. 힌트가 잘 맞으면 두 번 돌지 않는다.
+(`hotwords`)를 넣으면 원 표기가 살아나지만, **기본값은 꺼져 있다**. 실사용에서 기본 힌트 목록이
+통째로 전사문에 새어 나왔다 — 21분 통화에서 `Microsoft Teams` 308회, `Google Meet` 293회.
+같은 구간을 힌트 없이 돌리면 0회이고 고유 단어 비율도 올랐다(0.65 → 0.72).
+
+영어 제품명이 실제로 자주 나오는 회의라면 직접 켠다.
 
 | `VT_HINT_POLICY` | 동작 |
 |---|---|
-| `auto`(기본) | 힌트 사용, 잠식 시에만 재전사 |
+| `off`(기본값 — 힌트 목록이 비어 있으면 자동으로 끔) | 힌트 사용 안 함 |
+| `auto` | 힌트 사용, 결과가 힌트로 뒤덮이면 힌트 없이 한 번 더 돌려 나은 쪽 |
 | `always` | 항상 힌트 사용 |
-| `off` | 힌트 사용 안 함 |
 
-힌트 목록은 `VT_LANGUAGE_HINTS="Zoom,Slack,GitHub"`로 바꾸거나 더한다(`,` 구분, `-`면 끔).
+힌트 목록은 `VT_LANGUAGE_HINTS="Zoom,Slack,GitHub"`로 준다(`,` 구분, `none`·`-`면 끔).
+여러 단어로 된 힌트(`Microsoft Teams`)도 한 덩어리로 센다 — 예전에는 낱말 단위로만 비교해
+힌트가 문장을 뒤덮어도 알아채지 못했다.
+
+## 반복 환각 되살리기
+
+작은 모델은 조용하거나 잡음이 많은 구간에서 **같은 말을 수백 번** 되풀이한다. 실제로 21분 통화의
+186개 세그먼트 중 42개(22%)가 `"Cloud Cloud Cloud …"`(445회), `"Microsoft Teams, …"`(308회)였다.
+
+세 겹으로 막는다.
+
+1. **디코딩** — `beam_size`(기본 5, 예전 1)와 `condition_on_previous_text=False`(예전 `True`).
+   앞 구간 문맥이 반복을 다음 구간으로 번지게 하던 것을 끊는다.
+2. **구간 재시도** — 전사 결과가 반복 혈상이면 힌트 없이 엄한 임계값(`compression_ratio`
+   `no_speech`)으로 한 번 더 돌려 나은 쪽을 쓴다(`VT_REPEAT_RETRY_RATIO`, `0`이면 끔).
+3. **문장 정리** — 그래도 남은 고리는 `clean_repeats`가 하나로 접는다(문장을 새로 쓰지 않는다).
+
+실측(같은 300초 구간): 고유 단어 비율 0.65 → 0.72, 힌트 누수 0회.
+
+## 낱말을 틀리게 듣는 문제 (모델 등급)
+
+반복을 막아도 작은 모델은 **낱말을 틀린다.** 실제로 21분 통화에서
+
+```
+tiny  : "잠시 먹었냐? 네, 먹었죠?"        ← 틀림
+base  : 프롬프트를 주어야 "점심 먹었냐?"
+small : 프롬프트 없이 "점심 먹었냐?"       ← 기본값으로 채택
+```
+
+같은 8.5초 구간을 세 모델로 돌려 확인했다. 그래서 **기본 모델을 `small`로 올렸다**.
+속도는 60초 오디오에 5.7초(21분 → 약 2분)로 실사용에 충분하다.
+
+- `VT_MODEL_SIZE`: `small`(기본)·`base`·`tiny`(빠르지만 낱말을 틀린다)·`medium`·`large-v3`
+- `VT_WHISPER_PROMPT`: 한국어 담화 표지(`네, 여보세요? 그러니까요.` 등)를 `initial_prompt`로 준다.
+  21분 통화 60초 비교에서 **새어나오는 문장 0건**이었고 문장이 매끈해졌다. `tiny`·`base`에서
+  도움이 되고 `small`은 프롬프트 없이도 같은 결과다. 끄려면 `VT_WHISPER_PROMPT=none`.
+- `VT_WHISPER_VAD`: 무음 구간을 걷어낸다(기본 켬). 무음에서 지어내는 출력을 줄인다.
+
+> 정확도가 부족하면 `medium`을 권한다. `small`도 "경민터트" 같은 고유명사는 여전히 틀린다 —
+> 이름·제품명은 편집기에서 고치거나 `VT_LANGUAGE_HINTS`로 보강한다.
+
+| 변수 | 기본값 | 설명 |
+|---|---|---|
+| `VT_BEAM_SIZE` | `5` | 탐색 폭(1이면 빠르지만 반복에 취약) |
+| `VT_CONDITION_ON_PREVIOUS_TEXT` | `0` | 앞 구간 문맥을 이어받지 않는다 |
+| `VT_COMPRESSION_RATIO_THRESHOLD` | `2.4` | 이보다 압축률이 나쁘면 반복으로 본다 |
+| `VT_NO_SPEECH_THRESHOLD` | `0.6` | 이보다 무음 가능성이 높으면 건너뛴다 |
+| `VT_REPEAT_RETRY_RATIO` | `0.5` | 반복 혈상 판정 기준(고유율), `0`이면 재시도 끔 |
+| `VT_STRIP_REPEATS` | `1` | 문장 정리 단계를 쓸지 |
 
 ## 화자 구분
 
@@ -236,6 +322,21 @@ curl -X DELETE http://127.0.0.1:8000/recordings/<id>   # 삭제
 ```bash
 curl -X POST http://127.0.0.1:8000/jobs/<id>/summarize
 curl http://127.0.0.1:8000/jobs/<id>/summary     # 이미 만든 요약
+
+### 전사가 끝나면 자동으로
+
+업로드에 `auto_summary=1`을 붙이면 **전사가 끝나는 순간** 정리를 만든다 —
+요약 버튼을 안 눌러도 `summary.json`이 생긴다(웹 화면의 "전사가 끝나면 회의 정리 자동으로"
+확인란). 모델이 안 뜨거나 실패해도 전사 결과는 `done`이고, 사유는 작업의
+`summary_error`로 남는다.
+
+보관함의 기록도 정리할 수 있다:
+
+curl -X POST http://127.0.0.1:8000/recordings/<id>/summarize   # 만든 적이 없으면 모델로
+
+curl http://127.0.0.1:8000/recordings/<id>/summary             # 만든 정리를 다시 보기
+
+이미 만든 정리가 있으면 모델을 다시 부르지 않고 그대로 돌려준다(모델 호출 0회).
 ```
 
 ```json
@@ -276,6 +377,69 @@ curl http://127.0.0.1:8000/jobs/<id>/summary     # 이미 만든 요약
   `evidence: null`과 사유를 남긴다.
 - 처리가 전사 길이의 2배를 넘었는지 `within_budget`으로 알려 준다.
 - 상세 검증: `docs/verification-issue-13.md`.
+
+## 질문 — 전사 기록에 묻기
+
+요약은 회의 전체를 5문장으로 줄이지만, "예산은 얼마로 정했지?" 같은 개별 질문에는 답하지
+못한다. 검색은 문장을 찾아 주지만 그 문장을 읽고 판단하는 일은 사람 몫이었다. 질문 API는
+**검색으로 근거를 먼저 고른 뒤 그 근거만** 로컬 소형 모델에 준다(전사문 전체를 넣지 않는다).
+
+```bash
+curl -X POST http://127.0.0.1:8000/jobs/<id>/ask \
+  -H 'content-type: application/json' -d '{"question": "김 대리는 언제까지 뭘 해야 해?"}'
+curl -X POST http://127.0.0.1:8000/ask \
+  -H 'content-type: application/json' -d '{"question": "예산 증액률은?"}'   # 보관함 전체
+```
+
+```json
+{
+  "question": "김 대리는 언제까지 뭘 해야 해?",
+  "answer": "김 대리는 다음 주 금요일까지 보고서를 제출해 주세요.",
+  "status": "answered",
+  "evidence": [
+    {"recording_id": "550911d4…", "filename": "예산회의.wav", "index": 4,
+     "start": 31.5, "end": 38.0, "speaker": "화자1", "speaker_name": "박 팀장",
+     "text": "김 대리님이 다음 주 금요일까지 보고서를 제출해 주세요.", "highlights": []}
+  ],
+  "unsupported": [],
+  "model": "qwen2.5:1.5b-instruct", "backend": "ollama", "model_called": true,
+  "notes": []
+}
+```
+
+- **검색이 먼저다.** 질문에서 핵심 낱말을 뽑아 #12 색인으로 근거 세그먼트를 고른다. 한국어는
+  조사·어미를 떼고 앞 두 음절을 찾으므로 `예산은`으로 질문해도 `예산을`·`예산`을 찾는다.
+- **근거가 없으면 모델을 부르지 않는다.** `status: "not_found"`, `model_called: false`,
+  `evidence: []`로 답한다. 부르면 그럴듯한 추측이 나오고, 사용자는 그것이 회의에 없던 말인지
+  알 수 없다.
+- **근거 밖 내용 표시.** 답에 나온 숫자·영문 이름·인용부호 안의 말이 근거 문장에 없으면
+  `unsupported`에 넣고 `notes`로 알린다. #13의 인용 검사를 그대로 쓴다(`10%`·`10퍼센트`는 같은 값).
+- 모델이 스스로 "근거에서 찾지 못했습니다"라고 답하면 `status`가 `not_found`로 내려간다 —
+  근거는 있었지만 답은 없었다는 뜻이다(`model_called: true`).
+- `evidence`의 시각·화자는 **편집한 문장**(#10) 기준이다. 기록 id를 주면 그 기록의 편집본에서,
+  `/ask`는 색인에서 고른다.
+- 답변 모델은 요약과 같은 로컬 경로다(`VT_SUMMARIZER`). `VT_ASK_MODEL`로 모델만 바꿀 수 있다.
+  모델이 꺼져 있거나 주소가 로컬이 아니면 **아무것도 보내지 않고** `503` — 사유를 함께 준다.
+  `not_found`(근거 없음)는 모델 서버가 꺼져 있어도 같은 응답이다.
+- `limit`(기본 `VT_ASK_EVIDENCE_LIMIT`=5, 최대 12)으로 근거 문장 수를 바꾼다.
+- 상세 검증: `docs/verification-issue-17.md`.
+
+### 회의 중 묻기 (실시간 세션)
+
+#17은 **끝난 기록**에 답한다. `/stream` 세션이 진행 중인 동안에도 같은 방식으로 답한다 —
+마이크를 켜둔 채 `ask` 메시지를 보내면 **토큰이 도착하는 대로** `answer_delta`로 돌아온다.
+
+```js
+ws.send(JSON.stringify({ type: "ask", question: "아까 예산 얼마로 정했지?" }));
+// answer_evidence (근거, 모델 호출 전에) → answer_delta (토큰) → answer_done (최종)
+```
+
+- 근거는 **세션이 확정한 세그먼트**에서 골라 준다(세션은 색인에 아직 안 들어감) — 말하는
+  중인 부분 전사는 근거로 안 들어간다. 근거가 없으면 모델을 부르지 않고 `not_found`.
+- 답변을 만드는 동안에도 오디오 수신·부분 전사가 계속된다(전사가 스레드에 있는 #22가
+  전제). 실측 첫 토큰 1.48초(1.5B 모델), 근거 없는 질문은 0초에 `not_found`.
+- `id`(태스크)로 구분해 여러 질문을 동시에 던져도 섞이지 않는다.
+- 상세 검증: `docs/verification-issue-23.md`.
 
 ## 노트 연동·공유 (Obsidian·Notion)
 
@@ -359,10 +523,19 @@ ws.onmessage = (e) => {
 - `{"type":"ready", session_id, segments, text}` — 세션 열림(재연결이면 이전 확정문 포함)
 - `{"type":"interim", text, session_text}` — 부분 전사문(0.5초 간격 제한)
 - `{"type":"final", segment:{segment_id,start,end,text}, text}` — 발화 확정
+- `{"type":"dropped", chunks}` — 서버가 처리를 따라가지 못해 오래된 오디오를 버렸다(그만큼 텍스트가 빠진다)
+- `{"type":"answer_evidence"|"answer_delta"|"answer_done", id, …}` — 세션 질문. 토큰이 도착하는
+  대로 `answer_delta`로 온다(상세는 아래 "회의 중 묻기")
 - 텍스트 `stop`을 보내면 남은 발화를 확정하고 `{"type":"closed", text}`로 닫는다
 
+전사는 **스레드**에서 돌고 수신은 계속 흐른다 — 전사 중에도 `/health` 같은 다른 요청이 응답한다.
+부분 전사는 매번 끝 구간(`VT_STREAM_INTERIM_WINDOW_S`, 기본 3초)만 다시 전사하므로 발화가
+길어져도 한 번의 비용이 늘지 않는다. 지연이 중요한 기기라면 `VT_STREAM_MODEL_SIZE=base`로
+스트리밍 모델만 낮춘다(파일 전사는 `VT_MODEL_SIZE` 그대로).
+
 VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 끊겨도 확정문은 서버에 남고,
-같은 `session_id`로 다시 붙으면 `ready`에 실려 온다.
+같은 `session_id`로 다시 붙으면 `ready`에 실려 온다. 실측(17.6초 발화, small 모델): 실시간 대비
+1.09배, 전사 중 `/health` 응답 최대 41ms — 상세는 `docs/verification-issue-22.md`.
 
 ## 지원 형식
 
@@ -376,7 +549,7 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 |---|---|---|
 | `VT_ENGINE` | `faster-whisper` | `faster-whisper`·`openai-whisper`·`whisper.cpp` |
 | `VT_DEVICE` | `auto` | `auto`·`cpu`·`cuda`·`metal`·`vulkan` |
-| `VT_MODEL_SIZE` | `tiny` | 모델 등급(`tiny`·`base`·`small`·`medium`·`large-v3`) |
+| `VT_MODEL_SIZE` | `small` | 모델 등급(`tiny`·`base`·`small`·`medium`·`large-v3`) |
 | `VT_WHISPER_CPP_BIN` | `whisper-cli` | whisper.cpp 실행 파일 |
 | `VT_WHISPER_CPP_MODEL` | (없음) | whisper.cpp 모델 경로 |
 | `VT_CHUNK_SECONDS` | `300` | 구간 분할 길이(초) |
@@ -389,9 +562,18 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 | `VT_TRANSLATE_OFFLINE` | `1` | 로컬 캐시만 쓰고 외부 연결을 하지 않는다 |
 | `VT_VAD` | `silero` | `silero` 또는 `energy`(의존성 없음) |
 | `VT_STREAM_SILENCE_MS` | `1000` | 이만큼 조용하면 발화를 확정한다 |
+| `VT_STREAM_INTERIM_WINDOW_S` | `3.0` | 부분 전사가 매번 다시 전사하는 끝 구간(초) |
+| `VT_STREAM_MODEL_SIZE` | (없음) | 스트리밍 전용 모델 등급. 비우면 `VT_MODEL_SIZE` |
+| `VT_STREAM_QUEUE_CHUNKS` | `100` | 수신 큐 상한(0.1초 청크). 넘으면 오래된 청크를 버린다 |
 | `VT_LANGUAGE_THRESHOLD` | `0.5` | 검출 신뢰도가 이보다 낮으면 `low_confidence` |
-| `VT_LANGUAGE_HINTS` | (내장 목록) | 코드 스위칭용 어휘 힌트(`,` 구분, `-`면 끔) |
+| `VT_LANGUAGE_HINTS` | `none`(끔) | 코드 스위칭용 어휘 힌트(`,` 구분, `none`·`-`면 끔) |
 | `VT_HINT_POLICY` | `auto` | `auto`·`always`·`off` |
+| `VT_BEAM_SIZE` | `5` | 디코딩 탐색 폭 |
+| `VT_CONDITION_ON_PREVIOUS_TEXT` | `0` | `0`이면 반복 번짐을 끊는다 |
+| `VT_REPEAT_RETRY_RATIO` | `0.5` | 반복 환각 재시도 기준(0이면 끔) |
+| `VT_STRIP_REPEATS` | `1` | 문장 반복 정리 |
+| `VT_WHISPER_VAD` | `1` | 무음 구간을 VAD로 걷어낸다(무음 할루시네이션 감소) |
+| `VT_WHISPER_PROMPT` | (한국어 담화 표지) | `initial_prompt` 맥락 — 비우면 안 씀 |
 | `VT_DIARIZATION` | `embedding` | `embedding`(토큰 불필요)·`pyannote`(무료 HF 토큰) |
 | `VT_HF_TOKEN` | (없음) | pyannote 경로에만 필요. 비우면 자동으로 embedding |
 | `VT_MAX_SPEAKERS` | `8` | 자동 추정 상한 |
@@ -401,6 +583,8 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 | `VT_SUMMARIZE_LLAMACPP_URL` | `http://127.0.0.1:8080` | llama.cpp 주소(로컬만) |
 | `VT_SUMMARIZE_CHUNK_CHARS` | `2500` | 나눠 요약하는 글자 수 |
 | `VT_SUMMARIZE_TIMEOUT` | `300` | 모델 응답 제한(초) |
+| `VT_ASK_MODEL` | (요약 모델) | 질문 답변에 쓸 로컬 모델 이름(비우면 `VT_SUMMARIZE_MODEL`) |
+| `VT_ASK_EVIDENCE_LIMIT` | `5` | 질문 한 번에 모델에 주는 근거 문장 수(최대 12) |
 | `VT_NOTE_DIR` | `VT_DATA_DIR/notes` | Obsidian vault·Notion 가져오기 폴더 |
 | `VT_WEBHOOK_URL` | (없음) | 웹훅을 받을 주소(비우면 웹훅 연동 꺼짐) |
 | `VT_WEBHOOK_TIMEOUT` | `5` | 웹훅 응답 제한(초) |
@@ -419,11 +603,17 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 `docs/verification-issue-6.md`(화자 구분), `docs/verification-issue-11.md`(내보내기),
 `docs/verification-issue-9.md`(번역), `docs/verification-issue-10.md`(편집기),
 `docs/verification-issue-12.md`(검색·보관함), `docs/verification-issue-13.md`(요약),
-`docs/verification-issue-14.md`(노트 연동·공유)에 결과를 남겼다.
+`docs/verification-issue-14.md`(노트 연동·공유), `docs/verification-issue-17.md`(질문),
+`docs/verification-quality-2026-11-29.md`(반복 환각·힌트 누수·보관함 오염),
+`docs/verification-issue-22.md`(실시간 전사 서버 멈춤),
+`docs/verification-issue-23.md`(회의 중 실시간 질문),
+`docs/verification-auto-summary-2026-11-29.md`(전사 끝나면 자동 회의 정리),
+`docs/research-realtime-llm-2026-11-29.md`(실시간 LLM 대화 구현 조사)에 결과를 남겼다.
 편집기는 실제 Chromium으로 화면까지 확인한다(파형 픽셀 검사, 클릭 → 재생 위치, 되돌리기).
 
 ## 범위
 
 이 단계는 파일 전사(#4), 실시간 마이크(#5), 엔진·장치 선택(#15), 단어 타임스탬프(#7),
 다국어·언어 자동 검출(#8), 화자 구분(#6), 내보내기(#11), 번역(#9), 편집기(#10),
-검색·보관함(#12), 요약(#13), 노트 연동·공유(#14)를 다룬다.
+검색·보관함(#12), 요약(#13), 노트 연동·공유(#14), 전사 기록에 질문하기(#17),
+회의 중 실시간 LLM 대화(#23)를 다룬다.

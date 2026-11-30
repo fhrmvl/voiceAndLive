@@ -510,6 +510,46 @@ class OllamaSummarizer:
             raise SummaryError("요약 모델이 빈 응답을 주었습니다")
         return message
 
+    def stream_generate(self, system: str, prompt: str):
+        """토큰이 나오는 대로 yield 한다(Issue #23 — 회의 중 실시간 질문).
+
+        ``/api/chat``의 ``stream: true``은 JSON 라인(NDJSON)을 주므로,
+        한 줄마다 파싱해 ``message.content``을 꺼낸다.
+        """
+        import json as _json
+
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": prompt},
+            ],
+            "stream": True,
+            "options": {"temperature": 0, "num_predict": self.max_tokens},
+        }
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        request = urllib.request.Request(
+            f"{self.url}/api/chat", data=data,
+            headers={"content-type": "application/json"}, method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:  # noqa: S310 - 로컬 주소만
+                for line in response:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    chunk = _json.loads(line.decode("utf-8"))
+                    content = (chunk.get("message") or {}).get("content")
+                    if content:
+                        yield content
+                    if chunk.get("done"):
+                        break
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            raise SummaryError(
+                f"로컬 답변 모델 스트리밍에 실패했습니다({self.url}, {self.model}): {exc} — "
+                "`ollama serve`가 떠 있는지 확인하세요"
+            ) from exc
+
 
 class LlamaCppSummarizer:
     """직접 띄운 llama.cpp 서버의 OpenAI 호환 경로 — 오픈소스, 무료."""
@@ -596,6 +636,9 @@ class Summary:
     budget_seconds: float | None = None
     unsupported: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    # 어떤 원문에서 만들었는지 — 저장 기록에서 다시 볼 수 있다.
+    source_kind: str = "job"  # job | recording
+    source: dict = field(default_factory=dict)
 
     def as_dict(self) -> dict:
         return {
@@ -616,7 +659,29 @@ class Summary:
             ),
             "unsupported": list(self.unsupported),
             "notes": list(self.notes),
+            "source_kind": self.source_kind,
+            "source": dict(self.source),
         }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Summary":
+        """저장한 dict를 Summary로 되돌린다(이전 정리 재사용)."""
+        return cls(
+            summary=str(data.get("summary", "")),
+            topics=list(data.get("topics") or []),
+            decisions=list(data.get("decisions") or []),
+            todos=[dict(item) for item in (data.get("todos") or [])],
+            sentiment=str(data.get("sentiment") or ""),
+            model=str(data.get("model") or ""),
+            backend=str(data.get("backend") or ""),
+            chunks=int(data.get("chunks") or 1),
+            elapsed_seconds=float(data.get("elapsed_seconds") or 0.0),
+            budget_seconds=data.get("budget_seconds"),
+            unsupported=list(data.get("unsupported") or []),
+            notes=list(data.get("notes") or []),
+            source_kind=str(data.get("source_kind") or "job"),
+            source=dict(data.get("source") or {}),
+        )
 
 
 def segments_as_lines(segments: list[dict], labels: dict[str, str] | None = None) -> list[str]:
@@ -953,7 +1018,7 @@ def summarize_job(
             }
         ]
     active = summarizer or build_summarizer(settings)
-    return summarize_segments(
+    result = summarize_segments(
         segments,
         active,
         labels=dict(getattr(source, "speaker_labels", None) or {}),
@@ -961,3 +1026,47 @@ def summarize_job(
         or int(getattr(settings, "summarize_chunk_chars", DEFAULT_CHUNK_CHARS)),
         duration_seconds=float(getattr(source, "duration_seconds", 0.0) or 0.0) or None,
     )
+    result.source_kind = "job"
+    result.source = {"job_id": getattr(source, "id", "")}
+    return result
+
+
+def summarize_recording(
+    settings,
+    recording_id: str,
+    *,
+    summarizer: Summarizer | None = None,
+) -> Summary:
+    """보관함 기록 하나를 회의 정리로 요약한다.
+
+    ``summarize_job``과 달리 작업 저장소가 필요 없다 — 색인의 세그먼트를
+    그대로 써서 서버를 재시작해도 되살아난 기록도 정리할 수 있다.
+    """
+    from .search import open_index
+
+    record = open_index(settings).get_recording(recording_id, with_segments=True)
+    if record is None:
+        raise SummaryError(f"보관함에 없는 기록입니다: {recording_id}")
+    # 만든 정리가 있으면 다시 만들지 않는다(모델 호출 0회) —
+    # load_summary는 이미 저장 파일의 summary 필드(Summary.as_dict)를 준다.
+    saved = load_summary(settings, recording_id)
+    if saved is not None:
+        return Summary.from_dict(saved)
+    segments = [dict(s) for s in (record.get("segments") or [])]
+    if not segments:
+        text = str(record.get("text") or "").strip()
+        if not text:
+            raise SummaryError("요약할 전사문이 없습니다")
+        segments = [
+            {"start": 0.0, "end": float(record.get("duration_seconds") or 0.0), "text": text}
+        ]
+    active = summarizer or build_summarizer(settings)
+    result = summarize_segments(
+        segments,
+        active,
+        chunk_chars=int(getattr(settings, "summarize_chunk_chars", DEFAULT_CHUNK_CHARS)),
+        duration_seconds=float(record.get("duration_seconds") or 0.0) or None,
+    )
+    result.source_kind = "recording"
+    result.source = {"recording_id": recording_id, "filename": record.get("filename", "")}
+    return result

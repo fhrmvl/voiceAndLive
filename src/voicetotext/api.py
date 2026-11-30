@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+import threading
+import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Annotated
 
@@ -82,6 +87,43 @@ class ShareRequest(BaseModel):
     )
 
 
+def _with_speaker_names(store, evidence: list[dict]) -> list[dict]:
+    """보관함 질문의 근거에 화자 표시 이름을 입힌다(PATCH /speakers, Issue #6).
+
+    색인에는 ``화자1``만 남으므로, 메모리에 살아 있는 기록이면 붙인 이름으로 바꾼다.
+    """
+    labels: dict[str, dict[str, str]] = {}
+    for item in evidence:
+        recording = item.get("recording_id") or ""
+        if recording not in labels:
+            job = store.get(recording)
+            labels[recording] = dict(getattr(job, "speaker_labels", None) or {}) if job else {}
+        names = labels[recording]
+        speaker = item.get("speaker") or ""
+        item["speaker_name"] = names.get(speaker, speaker)
+    return evidence
+
+
+class AskRequest(BaseModel):
+    """전사 기록에 질문하는 본문(Issue #17): ``{"question": "예산은 얼마로 정했지?"}``."""
+
+    question: str = Field(..., min_length=1, max_length=500, description="자연어 질문(1~500자)")
+    recording: str | None = Field(
+        default=None,
+        description="질문할 기록 id. 비우면 보관함 전체에서 근거를 찾는다",
+    )
+    limit: int | None = Field(
+        default=None,
+        description="근거 문장 수 상한(기본 VT_ASK_EVIDENCE_LIMIT=5)",
+    )
+
+
+class HotwordsRequest(BaseModel):
+    """고유명사 사전 전체 교체(Issue #21): ``{"words": ["김경민", "VOTX"]}``."""
+
+    words: list[str] = Field(default_factory=list, max_length=100)
+
+
 def _extension(fmt: str) -> str:
     return "notion.json" if (fmt or "").lower() in {"notion", "json"} else "md"
 
@@ -92,6 +134,39 @@ def _edited_segments(settings, job) -> list[dict] | None:
     from .export import job_segments
 
     return job_segments(edited_job(job, settings))
+
+
+def _evidence_limit(settings, requested: int | None) -> int:
+    """근거 문장 수 상한 — 요청 값과 기본값을 함께 지킨다(1~12)."""
+    base = int(getattr(settings, "ask_evidence_limit", 5) or 5)
+    value = base if requested is None else int(requested)
+    return max(1, min(value, 12))
+
+
+def _answer_response(question: str, evidence: list[dict], settings, limit, *, asker=None) -> dict:
+    """근거로 답한다.
+
+    - 근거가 없으면 **모델을 부르지 않고** not_found를 돌려준다(AC-5). 모델 서버가
+      꺼져 있어도 같은 답이다 — 부를 모델이 없는 것과 답을 만들 근거가 없는 것을
+      함께 503으로 몰면 사용자는 사유를 알 수 없다.
+    - 모델 서버 없음·비로컬 주소는 503(AC-4). 이 검사는 요청을 보내기 전에 한다.
+    """
+    from .ask import Answer, AskError, ask_question, build_asker
+
+    count = _evidence_limit(settings, limit)
+    if not evidence:
+        return Answer(
+            question=question,
+            answer="근거에서 찾지 못했습니다.",
+            status="not_found",
+            notes=["질문한 낱말이 기록에 없어 모델을 부르지 않았습니다"],
+        ).as_dict()
+    try:
+        active = build_asker(settings, asker=asker)
+        answer = ask_question(question, evidence, asker=active, limit=count)
+    except AskError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return answer.as_dict()
 
 
 def _deliverable(settings, store, job_id: str):
@@ -199,13 +274,21 @@ def _readable(job) -> str:
     return segments_as_text(job.segments, job.speaker_labels)
 
 
-def create_app(settings: Settings | None = None, engine: Engine | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    engine: Engine | None = None,
+    live_asker=None,
+    summarizer=None,
+) -> FastAPI:
     settings = settings or Settings()
     app = FastAPI(title="voicetotext", version="0.1.0", description="무료·로컬 음성전사 API")
     store = JobStore(settings)
     sessions = SessionStore()
     app.state.sessions = sessions
     app.state.store = store
+    app.state.settings = settings
+    # 회의 정리용 모델 — 주입 안 하면 경로가 만들 때 만든다.
+    app.state.summarizer = summarizer
     # 작업별 편집 이력(Issue #10 AC-3) — 프로세스 안에서만 산다.
     app.state.editors = {}
 
@@ -215,6 +298,27 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         if engine is None:
             engine = build_engine(settings)
         return engine
+
+    # 스트리밍 전용 엔진(Issue #22) — 지연이 중요해 모델 등급을 따로 고를 수 있다.
+    # 설정이 비어 있거나 엔진을 주입받았으면 파일 전사와 같은 엔진을 쓴다.
+    stream_engine: list[Engine] = []
+
+    def get_stream_engine() -> Engine:
+        size = (settings.stream_model_size or "").strip()
+        if not size or engine is not None:
+            return get_engine()
+        if not stream_engine:
+            stream_engine.append(build_engine(replace(settings, model_size=size)))
+        return stream_engine[0]
+
+    # 회의 중 실시간 질문용 답변기(Issue #23) — 요약기와 같은 로컬 경로.
+    # 주입되는 것(`live_asker`)은 **백엔드**(generate·stream_generate)
+    # 이고, 세그먼트 점수 매기는 LiveAnswerer로 감싼 뒤 쓴다.
+    def get_live_answerer():
+        from .live import LiveAnswerer, build_live_backend
+
+        backend = live_asker if live_asker is not None else build_live_backend(settings)
+        return LiveAnswerer(backend, evidence_limit=settings.ask_evidence_limit)
 
     @app.get("/health")
     def health() -> dict:
@@ -257,6 +361,8 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         file: Annotated[UploadFile, File(description="오디오·영상 파일")],
         language: Annotated[str | None, Form(description="ko·en·ja·zh, 비우면 자동 검출")] = None,
         num_speakers: Annotated[int | None, Form(description="화자 수(비우면 자동 추정)")] = None,
+        auto_summary: Annotated[str | None, Form(description="1이면 전사 끝나자마자 회의 정리 자동 생성")]
+        = None,
     ):
         filename = file.filename or ""
         if num_speakers is not None and not 1 <= num_speakers <= 8:
@@ -301,7 +407,17 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
             store.discard(job.id)
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-        run_job_async(store, settings, active, job.id, upload, requested, num_speakers)
+        run_job_async(
+            store,
+            settings,
+            active,
+            job.id,
+            upload,
+            requested,
+            num_speakers,
+            auto_summary=auto_summary in ("1", "true", "yes", "on"),
+            summarizer=app.state.summarizer,
+        )
         job.language = requested
         job.detection_skipped = requested is not None
         return job.as_dict()
@@ -463,7 +579,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         if not isinstance(job, Job):
             return job
         try:
-            result = summarize_job(job, settings)
+            result = summarize_job(job, settings, summarizer=app.state.summarizer)
         except SummaryError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         payload = result.as_dict()
@@ -482,6 +598,56 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         if found is None:
             raise HTTPException(status_code=404, detail="아직 요약하지 않았습니다")
         return {"id": job.id, **found}
+
+    # --- 전사 기록에 질문하기(Issue #17) --------------------------------
+    @app.post("/jobs/{job_id}/ask")
+    def ask_recording(job_id: str, body: AskRequest):
+        """기록 하나에 질문한다 — 그 기록의 편집본 세그먼트에서 근거를 고른다(AC-1·AC-2).
+
+        답과 함께 근거(기록 id·시각·화자·문장)를 주고, 근거에서 확인되지 않는
+        숫자·이름은 ``unsupported``로 알린다(AC-3). 근거가 없으면 모델을 부르지
+        않는다(AC-5).
+        """
+        from .ask import rank_segments
+
+        question = (body.question or "").strip()
+        if not question:
+            raise HTTPException(status_code=422, detail="질문이 비어 있습니다")
+        job = _done_job_or_error(store, job_id, settings)
+        if not isinstance(job, Job):
+            return job
+        segments = _edited_segments(settings, job) or []
+        evidence = rank_segments(
+            question,
+            segments,
+            limit=_evidence_limit(settings, body.limit),
+            recording_id=job.id,
+            filename=job.filename or job.id,
+            labels=dict(getattr(job, "speaker_labels", None) or {}),
+        )
+        return _answer_response(question, evidence, settings, body.limit, asker=None)
+
+    @app.post("/ask")
+    def ask_library(body: AskRequest):
+        """보관함 전체에 질문한다 — 색인(#12)에서 근거를 고른다.
+
+        ``recording``을 주면 그 기록으로 범위를 좁힌다.
+        """
+        from .ask import find_evidence
+        from .search import open_index
+
+        question = (body.question or "").strip()
+        if not question:
+            raise HTTPException(status_code=422, detail="질문이 비어 있습니다")
+        evidence = find_evidence(
+            open_index(settings),
+            question,
+            recording_id=(body.recording or None),
+            limit=_evidence_limit(settings, body.limit),
+        )
+        return _answer_response(
+            question, _with_speaker_names(store, evidence), settings, body.limit, asker=None
+        )
 
     @app.get("/jobs/{job_id}/export/{fmt}")
     def export_job(job_id: str, fmt: str):
@@ -556,6 +722,63 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         app.state.store.discard(recording_id)
         app.state.editors.pop(recording_id, None)
         return {"id": recording_id, "deleted": True}
+
+    # --- 고유명사 사전(Issue #21) ----------------------------------------
+    @app.get("/hotwords")
+    def get_hotwords():
+        """등록한 고유명사 목록."""
+        from .hotwords import default_path, get_hotwords as load_hotwords
+
+        return {"words": load_hotwords(default_path(settings))}
+
+    @app.put("/hotwords")
+    def put_hotwords(body: HotwordsRequest):
+        """사전을 통째로 바꾼다. 전사에 즉시 반영된다."""
+        from .hotwords import HotwordError, default_path, set_hotwords
+
+        try:
+            words = set_hotwords(default_path(settings), body.words)
+        except HotwordError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        return {"words": words}
+
+    @app.post("/hotwords", status_code=201)
+    def add_hotword_route(body: dict):
+        """낱말 하나를 추가한다. 본문은 ``{"word": "김경민"}``."""
+        from .hotwords import HotwordError, add_hotword, default_path
+
+        word = str(body.get("word", "")).strip()
+        if not word:
+            raise HTTPException(status_code=422, detail="낱말이 필요합니다.")
+        try:
+            words = add_hotword(default_path(settings), word)
+        except HotwordError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        return {"words": words}
+
+    @app.delete("/hotwords")
+    def delete_hotword_route(body: dict):
+        """낱말 하나를 뺀다. 본문은 ``{"word": "김경민"}``."""
+        from .hotwords import default_path, remove_hotword
+
+        word = str(body.get("word", "")).strip()
+        if not word:
+            raise HTTPException(status_code=422, detail="낱말이 필요합니다.")
+        return {"words": remove_hotword(default_path(settings), word)}
+
+    @app.get("/jobs/{job_id}/hotword-candidates")
+    def hotword_candidates(job_id: str):
+        """이 기록에서 자주 나오는 낱말 — 편집기에서 사전으로 올릴 후보."""
+        from .hotwords import candidates_from_text, default_path, get_hotwords as load_hotwords
+
+        job = _done_job_or_error(store, job_id, settings)
+        if not isinstance(job, Job):
+            return job
+        segments = _edited_segments(settings, job) or []
+        text = " ".join(str(s.get("text", "")) for s in segments) or (job.transcript or "")
+        known = {w.lower() for w in load_hotwords(default_path(settings))}
+        words = [w for w in candidates_from_text(text) if w.lower() not in known]
+        return {"words": words}
 
     # --- 노트 내보내기·연동(Issue #14) ----------------------------------
     @app.get("/jobs/{job_id}/note")
@@ -646,6 +869,43 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
             raise HTTPException(status_code=404, detail="그런 공유 링크가 없습니다")
         revoke(settings, token)
         return {"id": recording_id, "revoked": True}
+
+    # --- 보관함 기록 회의 정리 -------------------------------------------
+    @app.post("/recordings/{recording_id}/summarize")
+    def summarize_recording_route(recording_id: str):
+        """보관함의 기록을 회의 정리로 요약한다.
+
+        전사 작업이 메모리에 남아 있지 않아도(서버 재시작 후) 색인의
+        세그먼트를 써서 된다. 만든 정리는 <recording>/summary.json에
+        남고, ``GET``으로 다시 볼 수 있다. 기존 요약은 덮어쓴다.
+        """
+        from .summarize import SummaryError, save_summary, summarize_recording
+
+        from .search import open_index
+
+        if open_index(settings).get_recording(recording_id) is None:
+            raise HTTPException(status_code=404, detail="그 기록이 없습니다")
+        try:
+            result = summarize_recording(settings, recording_id, summarizer=app.state.summarizer)
+        except SummaryError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        payload = result.as_dict()
+        saved_at = save_summary(settings, recording_id, payload)
+        return {"id": recording_id, **payload, "saved_at": saved_at}
+
+    @app.get("/recordings/{recording_id}/summary")
+    def get_recording_summary(recording_id: str):
+        """이 기록의 회의 정리(없으면 404)."""
+        from .summarize import load_summary
+
+        from .search import open_index
+
+        if open_index(settings).get_recording(recording_id) is None:
+            raise HTTPException(status_code=404, detail="그 기록이 없습니다")
+        found = load_summary(settings, recording_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail="아직 회의 정리가 없습니다")
+        return {"id": recording_id, **found}
 
     @app.get("/shared/{token}", response_class=HTMLResponse)
     def shared_page(token: str, format: str = ""):
@@ -809,6 +1069,44 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
             raise HTTPException(status_code=404, detail="이 작업의 오디오가 남아 있지 않습니다.")
         return FileResponse(job.audio_path, media_type="audio/wav", filename=f"{job_id}.wav")
 
+    @app.post("/tts")
+    def synthesize_tts(body: AskRequest):
+        """답변 텍스트를 로컬 TTS로 WAV로 합성한다(Issue #27 AC-1·AC-3).
+
+        텍스트는 질문 본문(``question``)에 실어 준다. 비로컬 TTS 주소는 합성을
+        보내기 **전에** 거절한다(AC-3). 합성 실패·꺼짐은 404(클라이언트는
+        텍스트 답변으로 유지한다, AC-2).
+        """
+        from .tts import DEFAULT_MAX_CHARS, TTSError, build_tts, store_audio, tts_available
+
+        text = (body.question or "").strip()
+        if not text:
+            raise HTTPException(status_code=422, detail="합성할 문장이 비어 있습니다")
+        if len(text) > DEFAULT_MAX_CHARS:
+            raise HTTPException(
+                status_code=422, detail=f"합성할 문장이 {DEFAULT_MAX_CHARS}자를 넘습니다"
+            )
+        if not getattr(settings, "tts", True) or not tts_available(settings):
+            raise HTTPException(status_code=404, detail="이 컴퓨터에 로컬 TTS가 없습니다")
+        try:
+            data = build_tts(settings)(text)
+        except TTSError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        url = store_audio(settings, data)
+        return {"url": url, "text": text}
+
+    @app.get("/files/tts/{name}")
+    def tts_file(name: str):
+        """합성한 답변 음성을 브라우저에서 재생한다(Issue #27 AC-1).
+
+        보관함(``data_dir/tts``) 안 파일만 준다 — 경로 탈출은 404.
+        """
+        base = (Path(settings.data_dir) / "tts").resolve()
+        path = (base / name).resolve()
+        if path.parent != base or not path.exists():
+            raise HTTPException(status_code=404, detail="그런 음성이 없습니다")
+        return FileResponse(path, media_type="audio/wav", filename=name)
+
     @app.get("/sessions/{session_id}/transcript")
     def get_session(session_id: str):
         session = sessions.get(session_id)
@@ -838,7 +1136,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
                 return
             session = sessions.get_or_create(hello.get("session_id"), requested)
             try:
-                active = get_engine()
+                active = get_stream_engine()
             except MediaError as exc:
                 await websocket.send_json({"type": "error", "detail": str(exc)})
                 await websocket.close(code=1011)
@@ -855,37 +1153,154 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
                 }
             )
 
-            while True:
-                message = await websocket.receive()
-                if message["type"] == "websocket.disconnect":
-                    break
-                if (audio := message.get("bytes")) is not None:
-                    for segment in streamer.feed(audio):
-                        await websocket.send_json(
+            # 전사는 **스레드**에서 돌린다(Issue #22). async 함수 안에서 동기 전사를
+            # 부르면 그동안 이벤트 루프가 막혀 오디오 수신·하트비트·다른 HTTP 요청이
+            # 모두 멈췄다(17초 발화에서 /health조차 응답하지 못했다).
+            # 수신은 계속 하고, 소비가 밀리면 큐 상한으로 막는다.
+            audio_queue: asyncio.Queue[bytes | None] = asyncio.Queue(
+                maxsize=settings.stream_queue_chunks
+            )
+            send_lock = asyncio.Lock()
+            dropped = 0
+            stopping = False
+
+            async def send(payload: dict) -> None:
+                async with send_lock:
+                    await websocket.send_json(payload)
+
+            async def consume() -> None:
+                nonlocal dropped
+                while True:
+                    chunk = await audio_queue.get()
+                    if chunk is None:
+                        return
+                    for segment in await asyncio.to_thread(streamer.feed, chunk):
+                        await send(
                             {
                                 "type": "final",
                                 "segment": segment.as_dict(),
                                 "text": session.transcript(),
                             }
                         )
-                    partial = streamer.interim()
+                    partial = await asyncio.to_thread(streamer.interim)
                     if partial:
-                        await websocket.send_json(
+                        await send(
                             {"type": "interim", "text": partial, "session_text": session.transcript()}
                         )
+                    # 오디오를 버렸으면 소비가 따라잡았으니 그 사실을 알린다.
+                    if dropped:
+                        await send({"type": "dropped", "chunks": dropped})
+                        dropped = 0
+
+            consumer = asyncio.create_task(consume())
+
+            # 세션 질문(Issue #23) — **전사가 도는 동안에도** 답이 흘러야 하므로
+            # 별도 태스크에서 만들고, 수신 루프는 즉시 계속한다(AC-3).
+            async def _answer_audio(task_id: str, text: str, send) -> None:
+                from .tts import DEFAULT_MAX_CHARS, TTSError, build_tts, store_audio, tts_available
+
+                if len(text) > DEFAULT_MAX_CHARS or not tts_available(settings):
+                    return  # 합성하지 않을 뿐 — 텍스트 답변은 이미 왔다(AC-2)
+                try:
+                    # say는 프로세스를 켜서 합성한다 — 이벤트 루프를 막지 않는다.
+                    data = await asyncio.to_thread(build_tts(settings), text)
+                except TTSError as exc:
+                    await send({"type": "tts_error", "id": task_id, "detail": str(exc)})
+                    return
+                await send({"type": "answer_audio", "id": task_id, "url": store_audio(settings, data)})
+
+            async def _answer_live(task_id: str, question: str, sess, send) -> None:
+                from .live import AskRejected
+
+                try:
+                    answerer = get_live_answerer()
+                except AskRejected as exc:
+                    await send(
+                        {"type": "answer_error", "id": task_id, "detail": str(exc)}
+                    )
+                    return
+                segments = [s.as_dict() for s in sess.segments]
+
+                try:
+                    gen = answerer.answer(question, segments)
+                    while True:
+                        # 생성기는 **스레드**에서 다음 이벤트 하나씩 꺼낸다 —
+                        # 그래야 모델이 토큰을 뱉는 대로 그 즉시 프레임이 나간다
+                        # (모든 이벤트를 쌓으면 첫 토큰이 끝날 때까지 기다린다).
+                        # next()는 I/O가 아니면 바로 돌아오므로 이벤트 루프가 막히지 않는다.
+                        kind, value = await asyncio.to_thread(gen.__next__)
+                        if kind == "evidence":
+                            await send(
+                                {"type": "answer_evidence", "id": task_id, "evidence": value}
+                            )
+                        elif kind == "delta":
+                            await send({"type": "answer_delta", "id": task_id, "text": value})
+                        elif kind == "done":
+                            await send({"type": "answer_done", "id": task_id, **value.as_dict()})
+                            # 답이 끝나면 그 답을 음성으로(로컬 TTS, Issue #27 AC-1).
+                            # 합성은 **이전**에 왔으므로 실패해도 텍스트 답변은
+                            # 이미 도착해 있다(AC-2). 비로컬 주소는 합성 요청을
+                            # 보내기 전에 거절한다(AC-3).
+                            if getattr(settings, "tts", True) and value.status == "answered" and value.answer:
+                                await _answer_audio(task_id, value.answer, send)
+                            break
+                except StopIteration:
+                    pass
+                except AskRejected as exc:
+                    await send(
+                        {"type": "answer_error", "id": task_id, "detail": str(exc)}
+                    )
+
+            while True:
+                message = await websocket.receive()
+                if message["type"] == "websocket.disconnect":
+                    break
+                if (audio := message.get("bytes")) is not None:
+                    try:
+                        audio_queue.put_nowait(audio)
+                    except asyncio.QueueFull:
+                        # 소비가 못 따라간다 — 가장 오래된 청크를 버려 지연이 무한히
+                        # 쌓이지 않게 한다(마이크 입력이 밀리는 것보다 낫다).
+                        try:
+                            audio_queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            pass
+                        audio_queue.put_nowait(audio)
+                        dropped += 1
                 elif message.get("text"):
                     payload = message["text"]
                     if payload.strip() in {"stop", "close"}:
-                        for segment in streamer.flush():
-                            await websocket.send_json(
-                                {
-                                    "type": "final",
-                                    "segment": segment.as_dict(),
-                                    "text": session.transcript(),
-                                }
-                            )
-                        await websocket.send_json({"type": "closed", "text": session.transcript()})
+                        stopping = True
                         break
+                    # 회의 중 질문(Issue #23) — {"type":"ask","question":"..."}
+                    # 전사가 도는 **동안에도** 답이 토큰 단위로 흘러야 하므로
+                    # 별도 태스크에서 만들고, 수신 루프는 즉시 계속한다.
+                    if payload.lstrip().startswith("{"):
+                        try:
+                            body = json.loads(payload)
+                        except json.JSONDecodeError:
+                            await send({"type": "error", "detail": "텍스트는 JSON(ask)이거나 stop이어야 합니다"})
+                            continue
+                        if body.get("type") == "ask":
+                            question = str(body.get("question") or "").strip()
+                            if not question:
+                                await send({"type": "error", "detail": "질문이 비어 있습니다"})
+                                continue
+                            task_id = f"ask-{uuid.uuid4().hex[:8]}"
+                            asyncio.create_task(_answer_live(task_id, question, session, send))
+
+            await audio_queue.put(None)
+            await consumer
+            if stopping:
+                for segment in await asyncio.to_thread(streamer.flush):
+                    await send(
+                        {
+                            "type": "final",
+                            "segment": segment.as_dict(),
+                            "text": session.transcript(),
+                        }
+                    )
+                await send({"type": "closed", "text": session.transcript()})
         except WebSocketDisconnect:
             pass
         finally:
