@@ -188,6 +188,13 @@ class Settings:
     # 노트 연동(Issue #14): Obsidian·Notion이 읽는 Markdown·JSON을 두는 폴더.
     # 비우면 data_dir/notes — Obsidian vault의 하위 폴더를 지정해 바로 볼 수 있다.
     note_export_dir: str = field(default_factory=partial(_env, "VT_NOTE_DIR", ""))
+    # 회의 중 질문에 음성으로 답하기(Issue #27). 꺼두면 ``VT_TTS=0``.
+    tts: bool = field(default_factory=partial(_flag_true, "VT_TTS", True))
+    # 로컬 TTS 서버 주소(POST JSON {text} → WAV). 비우면 macOS ``say``를 쓴다.
+    # 이 컴퓨터 주소만 허용 — 비로컬은 합성 전에 거절한다(AC-3).
+    tts_url: str = field(default_factory=partial(_env, "VT_TTS_URL", ""))
+    # say가 쓸 음성(예: "Eddy"). 비우면 say의 기본 한국어 음성을 쓴다.
+    tts_voice: str = field(default_factory=partial(_env, "VT_TTS_VOICE", ""))
     # 웹훅(무료 연동 경로): 받는 쪽은 자체 서버·무료 엔드포인트. 비우면 웹훅 연동은 꾾진다.
     webhook_url: str = field(default_factory=partial(_env, "VT_WEBHOOK_URL", ""))
     webhook_timeout: float = field(
