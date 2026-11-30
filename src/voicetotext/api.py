@@ -1069,6 +1069,44 @@ def create_app(
             raise HTTPException(status_code=404, detail="이 작업의 오디오가 남아 있지 않습니다.")
         return FileResponse(job.audio_path, media_type="audio/wav", filename=f"{job_id}.wav")
 
+    @app.post("/tts")
+    def synthesize_tts(body: AskRequest):
+        """답변 텍스트를 로컬 TTS로 WAV로 합성한다(Issue #27 AC-1·AC-3).
+
+        텍스트는 질문 본문(``question``)에 실어 준다. 비로컬 TTS 주소는 합성을
+        보내기 **전에** 거절한다(AC-3). 합성 실패·꺼짐은 404(클라이언트는
+        텍스트 답변으로 유지한다, AC-2).
+        """
+        from .tts import DEFAULT_MAX_CHARS, TTSError, build_tts, store_audio, tts_available
+
+        text = (body.question or "").strip()
+        if not text:
+            raise HTTPException(status_code=422, detail="합성할 문장이 비어 있습니다")
+        if len(text) > DEFAULT_MAX_CHARS:
+            raise HTTPException(
+                status_code=422, detail=f"합성할 문장이 {DEFAULT_MAX_CHARS}자를 넘습니다"
+            )
+        if not getattr(settings, "tts", True) or not tts_available(settings):
+            raise HTTPException(status_code=404, detail="이 컴퓨터에 로컬 TTS가 없습니다")
+        try:
+            data = build_tts(settings)(text)
+        except TTSError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        url = store_audio(settings, data)
+        return {"url": url, "text": text}
+
+    @app.get("/files/tts/{name}")
+    def tts_file(name: str):
+        """합성한 답변 음성을 브라우저에서 재생한다(Issue #27 AC-1).
+
+        보관함(``data_dir/tts``) 안 파일만 준다 — 경로 탈출은 404.
+        """
+        base = (Path(settings.data_dir) / "tts").resolve()
+        path = (base / name).resolve()
+        if path.parent != base or not path.exists():
+            raise HTTPException(status_code=404, detail="그런 음성이 없습니다")
+        return FileResponse(path, media_type="audio/wav", filename=name)
+
     @app.get("/sessions/{session_id}/transcript")
     def get_session(session_id: str):
         session = sessions.get(session_id)
@@ -1158,6 +1196,19 @@ def create_app(
 
             # 세션 질문(Issue #23) — **전사가 도는 동안에도** 답이 흘러야 하므로
             # 별도 태스크에서 만들고, 수신 루프는 즉시 계속한다(AC-3).
+            async def _answer_audio(task_id: str, text: str, send) -> None:
+                from .tts import DEFAULT_MAX_CHARS, TTSError, build_tts, store_audio, tts_available
+
+                if len(text) > DEFAULT_MAX_CHARS or not tts_available(settings):
+                    return  # 합성하지 않을 뿐 — 텍스트 답변은 이미 왔다(AC-2)
+                try:
+                    # say는 프로세스를 켜서 합성한다 — 이벤트 루프를 막지 않는다.
+                    data = await asyncio.to_thread(build_tts(settings), text)
+                except TTSError as exc:
+                    await send({"type": "tts_error", "id": task_id, "detail": str(exc)})
+                    return
+                await send({"type": "answer_audio", "id": task_id, "url": store_audio(settings, data)})
+
             async def _answer_live(task_id: str, question: str, sess, send) -> None:
                 from .live import AskRejected
 
@@ -1186,6 +1237,12 @@ def create_app(
                             await send({"type": "answer_delta", "id": task_id, "text": value})
                         elif kind == "done":
                             await send({"type": "answer_done", "id": task_id, **value.as_dict()})
+                            # 답이 끝나면 그 답을 음성으로(로컬 TTS, Issue #27 AC-1).
+                            # 합성은 **이전**에 왔으므로 실패해도 텍스트 답변은
+                            # 이미 도착해 있다(AC-2). 비로컬 주소는 합성 요청을
+                            # 보내기 전에 거절한다(AC-3).
+                            if getattr(settings, "tts", True) and value.status == "answered" and value.answer:
+                                await _answer_audio(task_id, value.answer, send)
                             break
                 except StopIteration:
                     pass
