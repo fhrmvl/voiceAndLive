@@ -323,6 +323,7 @@ def test_probe_retry_after_fail_ttl(monkeypatch):
         return state["voices"]
 
     probe = tts.VoiceProbe(say_fn=say, list_fn=list_fn)
+    monkeypatch.setattr(tts, "synthesize_say", say)  # CI(Linux)에는 say가 없다
     monkeypatch.setattr(tts, "_PROBE", probe)
     settings = Settings(work_dir="/tmp/voicetotext-test", vad="energy")
     synth = tts.build_tts(settings)
