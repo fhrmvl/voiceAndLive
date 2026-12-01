@@ -97,7 +97,7 @@ def test_answer_audio_frame_after_done():
         assert response.status_code == 200
         assert response.content.startswith(b"RIFF")
         assert _FakeTTSHandler.got, "TTS 서버에 텍스트가 보내지지 않았다"
-        assert "정해졌습니다" in _FakeTTSHandler.got[-1]
+        assert "회의를 시작합니다" in _FakeTTSHandler.got[-1]
     finally:
         server.shutdown()
 

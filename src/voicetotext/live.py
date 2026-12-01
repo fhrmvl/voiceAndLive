@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .ask import evidence_block, rank_segments
+from .ask import SentenceGate, evidence_block, rank_segments, strip_citations
 from .config import Settings
 from .summarize import SummaryError, build_summarizer
 
@@ -32,7 +32,9 @@ LIVE_SYSTEM = (
 )
 
 LIVE_PROMPT = """아래는 지금 진행 중인 회의에서 말해진 문장들(근거)이다.
-근거만 보고 질문에 답한다. 근거에 없는 숫자·이름은 넣지 않는다.
+근거에 있는 말만으로 한두 문장으로 답한다. 질문이 회의 중에 나온 것이면 그것을
+알려 주고, 근거에 답이 없으면 "아직 회의에서 정해지지 않았습니다"라고 답한다.
+근거에 없는 숫자·이름은 지어내지 않는다.
 
 근거:
 {evidence}
@@ -129,22 +131,39 @@ class LiveAnswerer:
             yield "done", final
             return
         prompt = LIVE_PROMPT.format(
-            evidence=evidence_block(evidence), question=question
+            evidence=evidence_block(evidence, stamps=False), question=question
         )
-        parts: list[str] = []
+        source = "\n".join(str(item.get("text", "")) for item in evidence)
+        # 문장이 끝날 때까지 모아 검사한 뒤에만 내보낸다 — 지어낸 수치가 든
+        # 문장은 화면에도 음성에도 남기지 않는다(Issue #37).
+        gate = SentenceGate(source)
         stream = getattr(self.backend, "stream_generate", None)
         try:
             if callable(stream):
                 for token in stream(LIVE_SYSTEM, prompt):
-                    if token:
-                        parts.append(token)
-                        yield "delta", token
+                    for sentence in gate.feed(token):
+                        yield "delta", sentence + " "
             else:  # 스트리밍을 안 하는 백엔드(가짜 포함)는 한 번에 준다
                 text = self.backend.generate(LIVE_SYSTEM, prompt)
-                if text:
-                    parts.append(text)
-                    yield "delta", text
-            if not "".join(parts).strip():
+                for sentence in gate.feed(text):
+                    yield "delta", sentence + " "
+            answer, dropped, tail = gate.finish()
+            for sentence in tail:  # 마지막 문장도 화면에 바로 보낸다
+                yield "delta", sentence + " "
+            if not answer.strip():
+                # 모든 문장이 지어낸 값이었다 — 빈 답을 내지 말고 상태로 알린다.
+                if dropped:
+                    yield "done", LiveAnswer(
+                        question=question,
+                        answer="",
+                        status="unverified",
+                        evidence=evidence,
+                        unsupported=dropped,
+                        model_called=True,
+                        model=getattr(self.backend, "model", "") or "",
+                        backend=getattr(self.backend, "name", "") or "",
+                    )
+                    return
                 raise AskRejected("모델이 빈 응답을 주었습니다")
         except (SummaryError, AskRejected):
             raise
@@ -152,10 +171,12 @@ class LiveAnswerer:
             raise AskRejected(f"답변 모델 오류: {exc}") from exc
         final = LiveAnswer(
             question=question,
-            answer="".join(parts).strip(),
+            # 모델이 근거 블록의 "[1] (00:00)"을 흉내 내 답에 붙인다 — 화면·TTS
+            # 어디에도 숫자로 남기지 않는다(Issue #37 AC-2).
+            answer=strip_citations(answer),
             status="answered",
             evidence=evidence,
-            unsupported=check_answer("".join(parts), evidence),
+            unsupported=dropped,
             model_called=True,
             model=getattr(self.backend, "model", "") or "",
             backend=getattr(self.backend, "name", "") or "",
