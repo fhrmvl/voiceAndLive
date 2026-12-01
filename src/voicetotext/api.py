@@ -1146,6 +1146,8 @@ def create_app(
         # 지금 답이 누구의 것이냐(중단 프레임을 그 id로 보낸다). 중단은 답당 1회.
         last_answer_task_id: str | None = None
         interrupted_answers: set[str] = set()
+        # 새 답변 시작 시 이전 답변을 중단시킨 프레임 전송 태스크들(Issue #36).
+        interrupt_tasks: set[asyncio.Task] = set()
         auto_ask_stop = asyncio.Event()
         watcher: asyncio.Task | None = None
         try:
@@ -1356,8 +1358,37 @@ def create_app(
             # 꺼진다(AC-3).
             auto_ask_fired_for: str | None = None
 
+            def _interrupt_frame(prev: str) -> asyncio.Task:
+                """이전 답변을 중단시킨다는 프레임을 보내는 태스크(Issue #36).
+
+                start_answer는 동기 함수라 await할 수 없다 — 별도 태스크로 보내고
+                끊긴 소켓 오류는 삼킨다(더 보낼 곳이 없을 뿐이다).
+                """
+
+                async def _send() -> None:
+                    try:
+                        await send({"type": "answer_interrupted", "id": prev})
+                    except (WebSocketDisconnect, RuntimeError):
+                        return
+
+                t = asyncio.create_task(_send())
+                t.add_done_callback(interrupt_tasks.discard)
+                return t
+
             def start_answer(question: str, auto_ask: bool = False) -> None:
                 nonlocal auto_ask_fired_for, last_answer_task_id
+                # 새 답변이 시작된다 — 앞 답변의 음성이 아직 합성·재생 중이면
+                # 멈춘다(Issue #36 AC-1). 클라이언트도 첫 프레임에서 멈추지만,
+                # 서버가 남은 합성을 계속 쌓으면 늦게 도착한 문장이 뒤늦게
+                # 재생될 수 있어 여기서도 취소한다.
+                if last_answer_task_id is not None and last_answer_task_id not in interrupted_answers:
+                    interrupted_answers.add(last_answer_task_id)
+                    for t in list(tts_tasks):
+                        t.cancel()
+                    prev = last_answer_task_id
+                    interrupt_tasks.add(
+                        _interrupt_frame(prev)
+                    )
                 task_id = f"ask-{uuid.uuid4().hex[:8]}"
                 last_answer_task_id = task_id  # 재생 중 발언 → 중단 프레임을 보낼 id
                 task = asyncio.create_task(
@@ -1471,6 +1502,8 @@ def create_app(
                 watcher.cancel()
             for t in list(tts_tasks):
                 t.cancel()  # 남은 합성(문장·전체)은 연결이 끊겼으니 더 안 한다
+            for t in list(interrupt_tasks):
+                t.cancel()  # 중단 프레임 전송도 더 보낼 곳이 없다(Issue #36)
             # 연결이 끊겨도 세션의 확정 전사문은 남는다(재연결 시 이어 받는다).
             # 이미 끊긴 소켓의 close()는 RuntimeError 또는 WebSocketDisconnect
             # (1006)를 던진다 — 정상 종료 경로이므로 조용히 넘긴다.

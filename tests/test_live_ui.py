@@ -44,6 +44,16 @@ def test_live_page_warns_on_insecure_origin():
     assert "https://" in html  # 해결책을 준다
 
 
+def test_live_page_interrupts_playback():
+    """중단은 재생 중인 오디오 자체를 멈춘다(Issue #36 AC-2·AC-3)."""
+    client = TestClient(create_app(settings=Settings(work_dir="/tmp/voicetotext-test", vad="energy")))
+    html = client.get("/live").text
+    assert "stopTaskPlayback" in html
+    assert "audio.pause()" in html          # 큐만 비우지 않고 재생을 멈춘다
+    assert "stopOtherPlayback" in html      # 새 답변이 시작되면 이전 답변 중단(AC-1)
+    assert "■ 재생 중단" in html
+
+
 def test_live_page_has_no_external_resources():
     client = TestClient(create_app(settings=Settings(work_dir="/tmp/voicetotext-test", vad="energy")))
     html = client.get("/live").text

@@ -1,0 +1,93 @@
+{
+  "schema_version": "1.3.0",
+  "taxonomy_version": "1.0.0",
+  "issue_id": "#35",
+  "title": "[Bug] ui: 다른 기기에서 마이크가 안 열린다 — 비보안 출처 안내·로컬 HTTPS 기동 없음",
+  "template_profile": "bug-report",
+  "classification": {
+    "type": "bug",
+    "primary_component": "ui",
+    "components": ["ui", "api"],
+    "quality_attributes": ["reliability", "security", "accessibility"],
+    "rule_id": "TYPE-01",
+    "status": "validated"
+  },
+  "planning": {
+    "priority": "p1",
+    "severity": "major",
+    "risk_level": "medium",
+    "phase": null,
+    "release_path": "normal"
+  },
+  "workflow": {
+    "state": "done",
+    "owner": "agent::VOTX"
+  },
+  "evidence": {
+    "policy": "standard",
+    "required_types": ["command-output"],
+    "state": "required"
+  },
+  "governance": {
+    "approval_policy": "standard",
+    "change_control": false,
+    "human_decisions": []
+  },
+  "contract_metadata": {
+    "semantic_revision": "r2",
+    "status": "effective",
+    "predecessor_revision": "r1",
+    "revision_kind": "amendment",
+    "source_provenance": [
+      "MR !38 병합 — fix(ui): 비보안 출처 안내·로컬 HTTPS 기동 (#35)",
+      "파이프라인 907 success (be221e3)",
+      "docs/verification-issue-35.md"
+    ],
+    "stale_bindings": [],
+    "execution_authority_inherited": false
+  },
+  "scope": {
+    "include": [
+      "UI가 비보안 출처(비-localhost http)를 알아채면 getUserMedia를 부르지 않고 이유와 해결책(https 주소)을 안내",
+      "VT_TLS_CERT·VT_TLS_KEY를 주면 앱이 HTTPS로 기동(uvicorn ssl 옵션), 없으면 지금처럼 HTTP",
+      "인증서/키 경로 오류는 기동 시 명확한 오류로 멈춤",
+      ".certs/ 는 .gitignore(키를 저장소에 넣지 않음)"
+    ],
+    "exclude": [
+      "외부 터널 서비스(ngrok·cloudflared) 연동",
+      "인증서 자동 발급(mkcert 호출 자동화) — 문서로만 안내"
+    ]
+  },
+  "acceptance_criteria": [
+    {
+      "id": "AC-1",
+      "statement": "비보안 출처에서 '대화 시작'을 누르면 getUserMedia를 부르지 않고 이유·해결책을 상태줄에 안내한다.",
+      "verification": "tests/test_live_ui.py::test_live_page_warns_on_insecure_origin + Playwright 실측(gumCalls=0)",
+      "evidence": ["Playwright: http://192.168.45.18:8001/live isSecureContext=false gumCalls=0, 안내 문구 표시"]
+    },
+    {
+      "id": "AC-2",
+      "statement": "VT_TLS_CERT·VT_TLS_KEY를 주면 HTTPS로 뜨고, 없으면 HTTP로 뜬다.",
+      "verification": "tests/test_tls.py 4건 + 실측 https 8443 /live·/health 200",
+      "evidence": ["curl -k https://127.0.0.1:8443/live → 200, /health → 200, https://192.168.45.18:8443/live → 200"]
+    },
+    {
+      "id": "AC-3",
+      "statement": "인증서 경로가 잘못되면 기동 시 분명한 오류로 멈춘다.",
+      "verification": "tests/test_tls.py 3건(한쪽만·없는 파일·짝 불일치, 하위 프로세스 포함)",
+      "evidence": ["python -m voicetotext → 'voicetotext: VT_TLS_CERT 파일을 찾을 수 없습니다: …' 종료코드 2, traceback 없음"]
+    },
+    {
+      "id": "AC-4",
+      "statement": "기존 브라우저 통합 테스트와 전체 스위트가 그대로 통과한다.",
+      "verification": "python -m pytest tests/ -q",
+      "evidence": ["479 passed, 72 warnings in 72.02s"]
+    }
+  ],
+  "relations": {
+    "parent": null,
+    "depends_on": ["#30", "#34"],
+    "blocks": [],
+    "related": ["#31", "#32"]
+  }
+}
