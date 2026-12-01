@@ -81,12 +81,37 @@ function setStatus(cls, text) { statusEl.className = cls; statusEl.textContent =
 // 문장 단위 TTS 재생 큐(Issue #32) — id마다 도착 순서대로 문장 WAV를 재생한다.
 // answer_interrupted가 오면 큐와 재생을 멈춘다.
 const playQ = {};
+// 중단된 답변 id — 이 뒤에 도착하는 문장 조각은 재생하지 않는다(Issue #36 AC-2).
+const interruptedIds = new Set();
 function ttsLine(taskId) {
   const b = document.getElementById("ans-" + taskId);
   if (!b) return null;
   let n = b.querySelector(".tts");
   if (!n) { n = el("div", ""); n.className = "tts"; b.append(n); }
   return n;
+}
+// 중단은 **오디오 자체**를 멈춰야 한다(Issue #36). 예전에는 큐만 비워서, 재생 중이던
+// 문장이 끝까지 울렸고 그 사이 새 답변 음성이 시작되면 둘이 겹쳐 들렸다.
+function stopTaskPlayback(taskId, label) {
+  const q = playQ[taskId];
+  if (!q) return;
+  q.interrupted = true;
+  q.queue.length = 0;
+  if (q.audio) {
+    try { q.audio.pause(); } catch (e) { /* 이미 끝난 오디오 */ }
+    // 중단된 오디오의 콜백이 다음 큐를 깨우지 않게 뗀다.
+    q.audio.onended = q.audio.onerror = null;
+    q.audio = null;
+  }
+  q.playing = false;
+  if (q.node) q.node.textContent = label || "■ 재생 중단";
+}
+// 새 답변이 시작되면 다른 답변의 재생을 멈춘다(AC-1) — 두 답변이 겹쳐 들리지 않게.
+function stopOtherPlayback(keepId) {
+  for (const id of Object.keys(playQ)) {
+    if (id === keepId) continue;
+    if (playQ[id].playing || playQ[id].audio) stopTaskPlayback(id);
+  }
 }
 function playNext(taskId) {
   const q = playQ[taskId];
@@ -97,12 +122,19 @@ function playNext(taskId) {
   q.playing = true;
   if (q.node) q.node.textContent = "▶ 재생 중… (다음: " + q.queue.length + ")";
   const audio = new Audio(url);
+  q.audio = audio;
   audio.onended = audio.onerror = () => {
+    q.audio = null;
     q.playing = false;
-    if (q.interrupted) { if (q.node) q.node.textContent = "■ 재생 중단"; delete playQ[taskId]; return; }
+    if (q.interrupted) { delete playQ[taskId]; return; }  // 표시는 중단 때 이미 했다
     playNext(taskId);
   };
-  audio.play().catch(() => { q.playing = false; playNext(taskId); });
+  audio.play().catch(() => {
+    q.audio = null;
+    q.playing = false;
+    if (q.interrupted) return;
+    playNext(taskId);
+  });
 }
 
 function connect() {
@@ -142,7 +174,11 @@ function onFrame(f) {
   }
   if (f.type === "answer_delta") {
     let b = document.getElementById("ans-" + f.id);
-    if (!b) { b = turn("ai", "답변"); b.id = "ans-" + f.id; }
+    if (!b) {
+      b = turn("ai", "답변"); b.id = "ans-" + f.id;
+      // 새 답변이 시작됐다 — 이전 답변 음성이 아직 울리고 있으면 멈춘다(AC-1).
+      stopOtherPlayback(f.id);
+    }
     b.textContent += f.text;
     return;
   }
@@ -168,24 +204,48 @@ function onFrame(f) {
     const b = document.getElementById("ans-" + f.id);
     if (b) {
       const n = el("div", "▶ 음성 답변 재생 중…"); n.className = "tts"; b.append(n);
+      // 중단이 이 오디오도 멈출 수 있게 같은 큐 자리에 등록한다(Issue #36).
+      const q = { queue: [], playing: true, interrupted: false, node: n, audio: null };
+      playQ[f.id] = q;
       const audio = new Audio(f.url);
-      audio.onended = () => { if (n) n.textContent = "▶ 음성 답변"; };
-      audio.play().catch(() => {});
+      q.audio = audio;
+      audio.onended = audio.onerror = () => {
+        q.audio = null; q.playing = false;
+        if (!q.interrupted && n.textContent) n.textContent = "▶ 음성 답변";
+      };
+      audio.play().catch(() => { q.audio = null; q.playing = false; });
     }
     return;
   }
   if (f.type === "answer_sentence") {
     // 문장 단위 TTS — 도착 순서대로 큐에 넣어 앞 문장이 먼저 재생(첫 소리 앞당김).
-    if (!playQ[f.id]) playQ[f.id] = { queue: [], playing: false, interrupted: false, node: ttsLine(f.id) };
+    // 이미 중단된 답변이면 재생하지 않는다(늦게 도착한 문장, AC-2).
+    if (interruptedIds.has(f.id)) {
+      const n = ttsLine(f.id); if (n) n.textContent = "■ 재생 중단";
+      return;
+    }
+    // 이미 멈춘 답변(새 답변이 시작돼 재생을 멈춘 경우)의 늦은 문장도 재생하지
+    // 않는다 — 그렇지 않으면 멈춘 답변이 한 문장씩 다시 울린다(Issue #36 AC-1·AC-2).
+    if (playQ[f.id] && playQ[f.id].interrupted) return;
+    if (!playQ[f.id]) {
+      stopOtherPlayback(f.id);  // 새 답변의 첫 문장 — 이전 답변 재생을 멈춘다(AC-1)
+      playQ[f.id] = { queue: [], playing: false, interrupted: false, node: ttsLine(f.id), audio: null };
+    }
     playQ[f.id].queue.push(f.url);
     playNext(f.id);
     return;
   }
   if (f.type === "answer_interrupted") {
-    // 사용자가 말을 해서 재생을 중단했다 — 큐·재생을 멈춘다.
-    if (playQ[f.id]) { playQ[f.id].interrupted = true; playQ[f.id].queue.length = 0; if (playQ[f.id].node) playQ[f.id].node.textContent = "■ 재생 중단"; }
+    // 사용자가 말을 해서 중단됐다 — 재생 중인 오디오·큐를 멈추고, 뒤에 오는
+    // 문장 조각은 재생하지 않는다(Issue #36 AC-2).
+    interruptedIds.add(f.id);
+    stopTaskPlayback(f.id, "■ 재생 중단 (말씀에)");
     const b = document.getElementById("ans-" + f.id);
-    if (b) { const n = b.querySelector(".tts"); if (n) n.textContent = "■ 재생 중단 (말씀에)"; else { const d = el("div", "■ 재생 중단 (말씀에)"); d.className = "tts"; b.append(d); } }
+    if (b) {
+      const n = b.querySelector(".tts");
+      if (n) n.textContent = "■ 재생 중단 (말씀에)";
+      else { const d = el("div", "■ 재생 중단 (말씀에)"); d.className = "tts"; b.append(d); }
+    }
     return;
   }
   if (f.type === "tts_error") {

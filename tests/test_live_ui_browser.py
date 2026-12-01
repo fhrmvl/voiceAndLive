@@ -155,3 +155,116 @@ def test_live_page_browser_flow(server):
         )
         page.wait_for_selector("#ans-t1 .tts")  # answer_sentence → 재생 시도 표시
         browser.close()
+
+
+# ---------------------------------------------------------------- Issue #36
+# 재생 중단이 **오디오 자체**를 멈추는지 — 예전에는 큐만 비워서 이전 답변이
+# 계속 울렸고, 새 답변 음성과 겹쳐 들렸다.
+
+FAKE_AUDIO_SCRIPT = """
+(() => {
+  window.__audios = [];
+  window.Audio = class FakeAudio {
+    constructor(url) { this.url = url; this.paused = false; this.playing = false; window.__audios.push(this); }
+    play() { this.playing = true; return Promise.resolve(); }
+    pause() { this.paused = true; this.playing = false; }
+  };
+})();
+"""
+
+
+def _fire(page, frames, gap_ms=30):
+    """가짜 WS로 서버 프레임을 순서대로 흘려보낸다."""
+    page.evaluate(
+        """([frames, gap]) => {
+             const ws = window.__lastWs;
+             frames.forEach((f, i) => setTimeout(
+               () => ws.onmessage && ws.onmessage({ data: JSON.stringify(f) }), i * gap));
+           }""",
+        [frames, gap_ms],
+    )
+
+
+def _sentence(task_id, seq, text):
+    return {"type": "answer_sentence", "id": task_id, "seq": seq, "text": text,
+            "url": f"/files/tts/{task_id}-{seq}.wav"}
+
+
+def test_new_answer_stops_previous_playback(server):
+    """새 답변이 시작되면 이전 답변의 재생이 즉시 멈춘다(Issue #36 AC-1)."""
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        page = browser.new_page()
+        page.add_init_script(FAKE_WS_SCRIPT)
+        page.add_init_script(FAKE_AUDIO_SCRIPT)
+        page.goto(BASE + "/live")
+        page.wait_for_function("document.getElementById('sess').textContent === 'sess-fake'")
+
+        # 첫 답변: 문장 두 개가 큐에 들어가 첫 문장이 재생 중이다.
+        _fire(page, [
+            {"type": "answer_delta", "id": "a1", "text": "첫 답변입니다."},
+            {"type": "answer_done", "id": "a1", "status": "answered", "answer": "첫 답변입니다."},
+            _sentence("a1", 0, "첫 답변입니다."),
+            _sentence("a1", 1, "이어집니다."),
+        ])
+        page.wait_for_function("window.__audios.length === 1")
+
+        # 둘째 답변이 시작된다 — 첫 답변의 재생 중 오디오가 멈춰야 한다.
+        _fire(page, [
+            {"type": "answer_delta", "id": "a2", "text": "둘째 답변입니다."},
+            _sentence("a2", 0, "둘째 답변입니다."),
+        ])
+        page.wait_for_function("window.__audios.length === 2")
+        state = page.evaluate("window.__audios.map(a => ({u: a.url, p: a.playing, paused: a.paused}))")
+        by_url = {s["u"]: s for s in state}
+        assert by_url["/files/tts/a1-0.wav"]["paused"] is True, (
+            "새 답변이 시작됐는데 이전 답변 오디오가 멈추지 않았다"
+        )
+        assert by_url["/files/tts/a2-0.wav"]["p"] is True, "새 답변 음성이 재생되지 않았다"
+        # 멈춘 첫 답변의 남은 문장(늦게 도착)도 재생하지 않는다.
+        count_before = page.evaluate("window.__audios.length")
+        _fire(page, [_sentence("a1", 1, "이어집니다.")])
+        page.wait_for_timeout(250)
+        assert page.evaluate("window.__audios.length") == count_before, (
+            "멈춘 답변의 늦은 문장이 재생됐다"
+        )
+        # 이전 답변 줄에는 중단 표시가 남는다
+        assert "재생 중단" in page.inner_text("#ans-a1 .tts")
+        browser.close()
+
+
+def test_interrupt_stops_playing_audio_and_late_sentences(server):
+    """answer_interrupted는 재생 중 오디오를 멈추고, 늦게 온 문장은 재생하지 않는다(Issue #36 AC-2·AC-3)."""
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        page = browser.new_page()
+        page.add_init_script(FAKE_WS_SCRIPT)
+        page.add_init_script(FAKE_AUDIO_SCRIPT)
+        page.goto(BASE + "/live")
+        page.wait_for_function("document.getElementById('sess').textContent === 'sess-fake'")
+
+        _fire(page, [
+            {"type": "answer_delta", "id": "b1", "text": "재생 중인 답변입니다."},
+            {"type": "answer_done", "id": "b1", "status": "answered", "answer": "재생 중인 답변입니다."},
+            _sentence("b1", 0, "재생 중인 답변입니다."),
+            _sentence("b1", 1, "아직 재생되지 않은 문장."),
+        ])
+        page.wait_for_function("window.__audios.length === 1")
+
+        # 사용자가 말을 했다 — 재생 중 오디오가 즉시 멈춘다.
+        _fire(page, [{"type": "answer_interrupted", "id": "b1"}])
+        page.wait_for_function("document.getElementById('ans-b1').textContent.includes('재생 중단')")
+        assert page.evaluate("window.__audios[0].paused") is True, (
+            "answer_interrupted를 받았는데 재생 중 오디오가 멈추지 않았다"
+        )
+
+        # 늦게 도착한 문장(중단 전에 합성되던 것)은 재생하지 않는다.
+        count_before = page.evaluate("window.__audios.length")
+        _fire(page, [_sentence("b1", 2, "뒤늦게 도착한 문장.")])
+        page.wait_for_timeout(300)
+        assert page.evaluate("window.__audios.length") == count_before, (
+            "중단된 답변의 문장이 뒤늦게 재생됐다"
+        )
+        # 큐도 비어 다음 답변에 영향이 없다
+        assert "재생 중단" in page.inner_text("#ans-b1 .tts")
+        browser.close()
