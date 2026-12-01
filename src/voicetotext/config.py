@@ -193,8 +193,18 @@ class Settings:
     # 로컬 TTS 서버 주소(POST JSON {text} → WAV). 비우면 macOS ``say``를 쓴다.
     # 이 컴퓨터 주소만 허용 — 비로컬은 합성 전에 거절한다(AC-3).
     tts_url: str = field(default_factory=partial(_env, "VT_TTS_URL", ""))
-    # say가 쓸 음성(예: "Eddy"). 비우면 say의 기본 한국어 음성을 쓴다.
+    # say가 쓸 음성(예: "Eddy"). 비우면 say가 실제로 소리를 내는 음성을 자동
+    # 탐지한다(Issue #28 — 기종에 따라 일부 음성이 침묵만 냄).
     tts_voice: str = field(default_factory=partial(_env, "VT_TTS_VOICE", ""))
+    # TTS 보관함 상한(Issue #29): 이 개수·용량까지만 남기고 나머지는 오래된
+    # 것부터 지운다. 0이면 해당 상한은 없다.
+    tts_max_files: int = field(default_factory=partial(_int, "VT_TTS_MAX_FILES", 100))
+    tts_max_mb: float = field(default_factory=partial(_float, "VT_TTS_MAX_MB", 64))
+    # 실시간 대화 침묵 감지(Issue #31): 마지막 오디오 이후 이 초를 침묵하면
+    # 마지막 확정 전사를 자동으로 질문한다. 0이면 끔(기존 동작: 명시적 ask만).
+    live_auto_ask_s: float = field(
+        default_factory=partial(_float, "VT_LIVE_AUTO_ASK_S", 3.0)
+    )
     # 웹훅(무료 연동 경로): 받는 쪽은 자체 서버·무료 엔드포인트. 비우면 웹훅 연동은 꾾진다.
     webhook_url: str = field(default_factory=partial(_env, "VT_WEBHOOK_URL", ""))
     webhook_timeout: float = field(

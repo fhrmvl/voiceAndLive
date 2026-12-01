@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+import time
 import uuid
 from dataclasses import replace
 from pathlib import Path
@@ -28,6 +29,7 @@ from .jobs import Job, JobStore, run_job_async
 from .language import UnsupportedLanguage, language_name, normalize_language, supported_languages
 from .media import MediaError, check_supported, extension_of
 from .stream import SessionStore, StreamTranscriber
+from .vad import _rms
 
 _CHUNK = 1024 * 1024
 
@@ -941,6 +943,13 @@ def create_app(
         )
         return {"query": q, "items": [hit.as_dict() for hit in hits], "total": len(hits)}
 
+    @app.get("/live", response_class=HTMLResponse)
+    def live_page():
+        """실시간 대화 화면(Issue #30) — 브라우저 마이크 → 전사·질문·음성 답변."""
+        from .web import page
+
+        return page("live.html")
+
     @app.get("/library", response_class=HTMLResponse)
     def library_page():
         """기록 목록·검색 화면."""
@@ -1126,6 +1135,19 @@ def create_app(
         await websocket.accept()
         session = None
         streamer = None
+        # 침묵 감지 자동 질문(Issue #31) 상태.
+        auto_ask_s = settings.live_auto_ask_s
+        last_audio_at: float | None = None  # 마지막 "소리" 프레임 수신 시각(monotonic)
+        last_final_text: str | None = None  # 마지막 확정 전사문
+        vad_speaking = False  # 지금 발화 진행 중인지(VAD pending) — 소비 스레드가 쓰고 워치가 읽음
+        answer_tasks: set[asyncio.Task] = set()
+        # 문장 단위 합성 태스크들(Issue #32) — 재생을 중단하면 남은 것을 취소한다.
+        tts_tasks: set[asyncio.Task] = set()
+        # 지금 답이 누구의 것이냐(중단 프레임을 그 id로 보낸다). 중단은 답당 1회.
+        last_answer_task_id: str | None = None
+        interrupted_answers: set[str] = set()
+        auto_ask_stop = asyncio.Event()
+        watcher: asyncio.Task | None = None
         try:
             hello = await websocket.receive_json()
             try:
@@ -1166,15 +1188,36 @@ def create_app(
 
             async def send(payload: dict) -> None:
                 async with send_lock:
-                    await websocket.send_json(payload)
+                    try:
+                        await websocket.send_json(payload)
+                    except RuntimeError:
+                        # 닫힌 소켓에 보내는 것은 **오류**가 아니라 "클라이언트가
+                        # 떠났다"다 — 태스크는 조용히 멈추고 수신 루프가 끊김을
+                        # 알아채 정리한다(별의별 "Task exception never retrieved").
+                        raise WebSocketDisconnect(code=1000) from None
 
             async def consume() -> None:
-                nonlocal dropped
+                nonlocal dropped, last_final_text, last_audio_at, vad_speaking
                 while True:
                     chunk = await audio_queue.get()
                     if chunk is None:
                         return
-                    for segment in await asyncio.to_thread(streamer.feed, chunk):
+
+                    def _feed(c):
+                        # VAD 상태는 **스레드 안에서**만 건든다 — feed와 같은
+                        # 호출에서 확인해야 feed(스레드)와 동시에 읽는 경합이 없다.
+                        segments = list(streamer.feed(c))
+                        return segments, bool(streamer.vad.pending())
+
+                    segments, speaking = await asyncio.to_thread(_feed, chunk)
+                    vad_speaking = speaking  # 워치가 다음 틱에서부터 본다
+                    # "소리"(발화 진행) 중이거나 확정 구간이 나온 순간이
+                    # "마지막 발화"다 — 침묵 타이머는 그 이후부터 쌓인다.
+                    # 무음만(마이크 대기)이면 갱신하지 않아 침묵이 쌓인다(AC-2).
+                    if speaking or segments:
+                        last_audio_at = time.monotonic()
+                    for segment in segments:
+                        last_final_text = session.transcript()
                         await send(
                             {
                                 "type": "final",
@@ -1196,6 +1239,48 @@ def create_app(
 
             # 세션 질문(Issue #23) — **전사가 도는 동안에도** 답이 흘러야 하므로
             # 별도 태스크에서 만들고, 수신 루프는 즉시 계속한다(AC-3).
+            # 문장 단위 합성(Issue #32) — 문장별로 합성해 순서대로 answer_sentence.
+            # 전체 합성(answer_audio)도 병렬로 만들어 기존 클라이언트 호환을 유지한다.
+            def _tts_task(t):
+                tts_tasks.add(t)
+                t.add_done_callback(tts_tasks.discard)
+                return t
+
+            async def _send_sentence(task_id: str, seq: int, text: str, mark: dict) -> None:
+                from .tts import TTSError, build_tts, store_audio
+
+                try:
+                    data = await asyncio.to_thread(build_tts(settings), text)
+                except asyncio.CancelledError:
+                    # 재생 중단으로 취소된 태스크 — 합성 결과도 보내지 않는다.
+                    raise
+                except TTSError as exc:
+                    await send({"type": "tts_error", "id": task_id, "seq": seq, "detail": str(exc)})
+                    return
+                await send(
+                    {"type": "answer_sentence", "id": task_id, "seq": seq, "text": text, "url": store_audio(settings, data), **mark}
+                )
+
+            async def _answer_audio_sentences(task_id: str, answer: str, send, mark: dict) -> None:
+                from .tts import DEFAULT_MAX_CHARS, split_sentences, tts_available
+
+                if len(answer) > DEFAULT_MAX_CHARS or not tts_available(settings):
+                    return  # 합성하지 않을 뿐 — 텍스트 답변은 이미 왔다
+                sentences = split_sentences(answer)
+
+                async def sentences_task() -> None:
+                    # 순서대로 합성·전송 — 앞 문장이 먼저 도착해야 재생이
+                    # 순서대로 된다(AC-1). 중단 취소는 각 문장 대기점에서 발생.
+                    for seq, sentence in enumerate(sentences or [answer]):
+                        await _send_sentence(task_id, seq, sentence, mark)
+
+                async def full_task() -> None:
+                    # 전체 합성 — answer_audio(호환)는 문장들과 병렬로, 뒤에 온다.
+                    await _answer_audio(task_id, answer, send)
+
+                _tts_task(asyncio.create_task(sentences_task()))
+                _tts_task(asyncio.create_task(full_task()))
+
             async def _answer_audio(task_id: str, text: str, send) -> None:
                 from .tts import DEFAULT_MAX_CHARS, TTSError, build_tts, store_audio, tts_available
 
@@ -1209,14 +1294,24 @@ def create_app(
                     return
                 await send({"type": "answer_audio", "id": task_id, "url": store_audio(settings, data)})
 
-            async def _answer_live(task_id: str, question: str, sess, send) -> None:
+            async def _answer_live(task_id: str, question: str, sess, send, auto_ask: bool = False) -> None:
                 from .live import AskRejected
 
+                mark = {"auto_ask": auto_ask} if auto_ask else {}
+                try:
+                    await _answer_live_inner(task_id, question, sess, send, mark)
+                except (WebSocketDisconnect, RuntimeError, StopIteration):
+                    # 클라이언트가 끊긴 뒤에도 태스크는 남는다 — 더 이상 보낼 곳이
+                    # 없으니 조용히 끝낸다("Task exception never retrieved" 방지).
+                    return
+
+            async def _answer_live_inner(task_id: str, question: str, sess, send, mark: dict) -> None:
+                from .live import AskRejected
                 try:
                     answerer = get_live_answerer()
                 except AskRejected as exc:
                     await send(
-                        {"type": "answer_error", "id": task_id, "detail": str(exc)}
+                        {"type": "answer_error", "id": task_id, "detail": str(exc), **mark}
                     )
                     return
                 segments = [s.as_dict() for s in sess.segments]
@@ -1231,18 +1326,17 @@ def create_app(
                         kind, value = await asyncio.to_thread(gen.__next__)
                         if kind == "evidence":
                             await send(
-                                {"type": "answer_evidence", "id": task_id, "evidence": value}
+                                {"type": "answer_evidence", "id": task_id, "evidence": value, **mark}
                             )
                         elif kind == "delta":
-                            await send({"type": "answer_delta", "id": task_id, "text": value})
+                            await send({"type": "answer_delta", "id": task_id, "text": value, **mark})
                         elif kind == "done":
-                            await send({"type": "answer_done", "id": task_id, **value.as_dict()})
-                            # 답이 끝나면 그 답을 음성으로(로컬 TTS, Issue #27 AC-1).
-                            # 합성은 **이전**에 왔으므로 실패해도 텍스트 답변은
-                            # 이미 도착해 있다(AC-2). 비로컬 주소는 합성 요청을
-                            # 보내기 전에 거절한다(AC-3).
+                            await send({"type": "answer_done", "id": task_id, **value.as_dict(), **mark})
+                            # 답을 음성으로 — **문장 단위로** 합성해 앞 문장이 먼저
+                            # 도착한다(Issue #32). 전체 합성(answer_audio)도
+                            # 병렬로 유지해 기존 클라이언트는 그대로 동작한다.
                             if getattr(settings, "tts", True) and value.status == "answered" and value.answer:
-                                await _answer_audio(task_id, value.answer, send)
+                                await _answer_audio_sentences(task_id, value.answer, send, mark)
                             break
                 except StopIteration:
                     pass
@@ -1251,11 +1345,77 @@ def create_app(
                         {"type": "answer_error", "id": task_id, "detail": str(exc)}
                     )
 
+            # ----------------------------------------------------------
+            # 침묵 감지 자동 질문(Issue #31) — 마지막 발화 이후 N초 침묵이면
+            # 마지막 확정 전사를 자동으로 질문한다.
+            #
+            # 침묵이란 **메시지가 안 오는 것**이므로 수신 루프는 막혀 있고,
+            # 타이머를 돌릴 **워치 태스크**가 0.25초마다 조건을 본다.
+            # 재트리거 방지는 세 가지로: 답변이 진행 중이면 대기, 같은 전사문은
+            # 한 번만(명시적 질문으로 이미 물은 말도 포함), 0이면 기능 자체가
+            # 꺼진다(AC-3).
+            auto_ask_fired_for: str | None = None
+
+            def start_answer(question: str, auto_ask: bool = False) -> None:
+                nonlocal auto_ask_fired_for, last_answer_task_id
+                task_id = f"ask-{uuid.uuid4().hex[:8]}"
+                last_answer_task_id = task_id  # 재생 중 발언 → 중단 프레임을 보낼 id
+                task = asyncio.create_task(
+                    _answer_live(task_id, question, session, send, auto_ask=auto_ask)
+                )
+                answer_tasks.add(task)
+                task.add_done_callback(answer_tasks.discard)
+                if not auto_ask and last_final_text:
+                    # 명시적 질문은 "이미 물은 말"로 취급 — 같은 말에 자동
+                    # 질문이 또 가서는 안 된다(AC-2의 침묵 중 명시 ask도 포함).
+                    auto_ask_fired_for = last_final_text
+
+            async def maybe_auto_ask() -> None:
+                nonlocal auto_ask_fired_for
+                if auto_ask_s <= 0 or last_audio_at is None or vad_speaking:
+                    return  # 꺼짐 · 소리 없었음 · 지금 말하는 중
+                text = last_final_text
+                if not text or answer_tasks:  # 전사 없음(빈 세션) · 답변 진행 중
+                    return
+                if auto_ask_fired_for == text:  # 같은 전사문은 재질문 금지
+                    return
+                if time.monotonic() - last_audio_at < auto_ask_s:
+                    return
+                auto_ask_fired_for = text
+                await send({"type": "auto_ask", "question": text})
+                start_answer(text, auto_ask=True)
+
+            async def auto_ask_watch() -> None:
+                while not auto_ask_stop.is_set():
+                    try:
+                        await asyncio.wait_for(auto_ask_stop.wait(), timeout=0.25)
+                    except asyncio.TimeoutError:
+                        pass
+                    if auto_ask_stop.is_set():
+                        return
+                    await maybe_auto_ask()
+
+            watcher = asyncio.create_task(auto_ask_watch())
+
             while True:
                 message = await websocket.receive()
                 if message["type"] == "websocket.disconnect":
                     break
                 if (audio := message.get("bytes")) is not None:
+                    # 사용자가 말하는 중이고, 지금 답의 음성 합성이 진행 중이면
+                    # 재생을 중단한다(Issue #32 AC-3) — 남은 합성 태스크만 취소하고,
+                    # 텍스트 답변(answer_done)은 이미 왔으므로 유지된다.
+                    # "말하는 중"은 **이 프레임 자체**의 에너지로 본다 —
+                    # vad.pending()는 소비 스레드 상태라 여기서는 늦게 바뀐다.
+                    if (
+                        last_answer_task_id is not None
+                        and last_answer_task_id not in interrupted_answers
+                        and _rms(audio) >= 0.01  # VAD 기본 임계와 같은 크기
+                    ):
+                        interrupted_answers.add(last_answer_task_id)
+                        for t in list(tts_tasks):
+                            t.cancel()
+                        await send({"type": "answer_interrupted", "id": last_answer_task_id})
                     try:
                         audio_queue.put_nowait(audio)
                     except asyncio.QueueFull:
@@ -1286,9 +1446,11 @@ def create_app(
                             if not question:
                                 await send({"type": "error", "detail": "질문이 비어 있습니다"})
                                 continue
-                            task_id = f"ask-{uuid.uuid4().hex[:8]}"
-                            asyncio.create_task(_answer_live(task_id, question, session, send))
+                            start_answer(question)
 
+            auto_ask_stop.set()
+            if watcher is not None:
+                await watcher
             await audio_queue.put(None)
             await consumer
             if stopping:
@@ -1304,6 +1466,11 @@ def create_app(
         except WebSocketDisconnect:
             pass
         finally:
+            auto_ask_stop.set()
+            if watcher is not None and not watcher.done():
+                watcher.cancel()
+            for t in list(tts_tasks):
+                t.cancel()  # 남은 합성(문장·전체)은 연결이 끊겼으니 더 안 한다
             # 연결이 끊겨도 세션의 확정 전사문은 남는다(재연결 시 이어 받는다).
             try:
                 await websocket.close()
