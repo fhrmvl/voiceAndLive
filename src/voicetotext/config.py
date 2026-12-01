@@ -125,7 +125,7 @@ class Settings:
     # 요약(Issue #13): ollama(기본, 로컬 서버) · llamacpp(자체 서버) · none
     summarizer: str = field(default_factory=partial(_env, "VT_SUMMARIZER", "ollama"))
     summarize_model: str = field(
-        default_factory=partial(_env, "VT_SUMMARIZE_MODEL", "qwen2.5:1.5b-instruct")
+        default_factory=partial(_env, "VT_SUMMARIZE_MODEL", "qwen2.5:7b")
     )
     summarize_url: str = field(
         default_factory=partial(_env, "VT_SUMMARIZE_URL", "http://127.0.0.1:11434")

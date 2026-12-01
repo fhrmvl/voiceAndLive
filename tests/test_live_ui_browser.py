@@ -268,3 +268,97 @@ def test_interrupt_stops_playing_audio_and_late_sentences(server):
         # 큐도 비어 다음 답변에 영향이 없다
         assert "재생 중단" in page.inner_text("#ans-b1 .tts")
         browser.close()
+
+
+# ---------------------------------------------------------------- Issue #40
+# 답변 음성이 재생되면 마이크가 그 소리를 다시 받아 전사·질문에 섞이는
+# **자기 되먹임 루프**. 재생 중에는 전송을 멈추고(AC-1), 사용자가 실제로
+# 말하면(barge-in) 재생을 중단하고 전송을 재개한다(AC-2).
+
+def _mic_frame(page, amplitude, times=1):
+    """마이크 입력 프레임을 amplitude 크기로 흉내 낸다. send 수를 돌려준다."""
+    return page.evaluate(
+        """([amp, times]) => {
+             const before = window.__binaryCount || 0;
+             const p = window.__proc;
+             const ch = new Float32Array(4096).fill(amp);
+             for (let i = 0; i < times; i++) p.onaudioprocess({ inputBuffer: { getChannelData: () => ch } });
+             return (window.__binaryCount || 0) - before;
+           }""",
+        [amplitude, times],
+    )
+
+
+def test_no_send_while_tts_playing(server):
+    """재생 중에는 마이크 오디오를 서버에 보내지 않는다(Issue #40 AC-1)."""
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        page = browser.new_page()
+        page.add_init_script(FAKE_WS_SCRIPT)
+        page.add_init_script(FAKE_AUDIO_SCRIPT)
+        page.goto(BASE + "/live")
+        page.wait_for_function("document.getElementById('sess').textContent === 'sess-fake'")
+        page.click("#mic")
+        page.wait_for_function("document.getElementById('status').textContent.includes('들리고')")
+
+        # 재생이 없다 — 그대로 전송된다(회귀 방지)
+        assert _mic_frame(page, 0.1) == 1
+        assert page.evaluate("window.isPlaying()") is False
+
+        # 답변 재생이 시작된다
+        _fire(page, [
+            {"type": "answer_delta", "id": "p1", "text": "재생 중인 답변입니다."},
+            {"type": "answer_done", "id": "p1", "status": "answered", "answer": "재생 중인 답변입니다."},
+            _sentence("p1", 0, "재생 중인 답변입니다."),
+        ])
+        page.wait_for_function("window.__audios.length === 1")
+        assert page.evaluate("window.isPlaying()") is True
+
+        # 재생 중 — TTS 자기 소리(AEC 잔향, 임계 미만)는 send가 안 된다(AC-1)
+        assert _mic_frame(page, 0.02) == 0, "재생 중인데 마이크 오디오를 보냈다"
+        assert _mic_frame(page, 0.02, times=5) == 0
+        assert page.evaluate("window.__audios[0].paused") is False, "잔향에 재생이 멈췄다"
+
+        # 사용자가 실제로 말하면(barge-in) — 임계 넘는 프레임이 연속 2개면
+        # 재생을 중단하고 그 말부터 보낸다(AC-2). 1번째는 감지용(안 보냄).
+        assert _mic_frame(page, 0.5) == 0, "barge-in 1번째 프레임은 보냈으면 안 된다"
+        assert page.evaluate("window.__audios[0].paused") is False, "1개 프레임에 재생이 멈췄다"
+        # 2번째 연속 — 재생 중단 + 그 말은 보내진다
+        assert _mic_frame(page, 0.5) == 1, "barge-in 2번째 프레임에서 중단·전송이 안 됐다"
+        page.wait_for_function("window.__audios[0].paused === true")
+        assert page.evaluate("window.isPlaying()") is False, "barge-in에 재생이 멈추지 않았다"
+        # 중단 후 — 보통 음성 크기만으로도 바로 전송된다
+        assert _mic_frame(page, 0.1) == 1, "중단 후에도 전송이 재개되지 않았다"
+        assert "재생 중단" in page.inner_text("#ans-p1 .tts")
+        browser.close()
+
+
+def test_barge_in_needs_two_consecutive_frames(server):
+    """임계 넘는 프레임 하나(연속 두 개 아님)로는 재생이 안 멈춘다(Issue #40 AC-2)."""
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        page = browser.new_page()
+        page.add_init_script(FAKE_WS_SCRIPT)
+        page.add_init_script(FAKE_AUDIO_SCRIPT)
+        page.goto(BASE + "/live")
+        page.wait_for_function("document.getElementById('sess').textContent === 'sess-fake'")
+        page.click("#mic")
+        page.wait_for_function("document.getElementById('status').textContent.includes('들리고')")
+
+        _fire(page, [
+            {"type": "answer_delta", "id": "n1", "text": "재생 중인 답변입니다."},
+            _sentence("n1", 0, "재생 중인 답변입니다."),
+        ])
+        page.wait_for_function("window.__audios.length === 1")
+        assert page.evaluate("window.isPlaying()") is True
+
+        # 임계 넘는 프레임 **하나** — 카운트 1, 보냄도·중단도 안 되고(2연속 필요)
+        assert _mic_frame(page, 0.5) == 0
+        assert page.evaluate("window.__audios[0].paused") is False, "단 프레임에 재생이 멈췄다"
+        # 이어서 작아지면 카운트가 리셋되어 재생은 계속된다
+        assert _mic_frame(page, 0.01) == 0, "재생 중인데 보냈으면 안 된다"
+        assert page.evaluate("window.__audios[0].paused") is False
+        # 다시 임계 1개 — 다시 카운트 1부터(연속 두 개가 아니므로 중단 안 함)
+        assert _mic_frame(page, 0.5) == 0
+        assert page.evaluate("window.__audios[0].paused") is False
+        browser.close()

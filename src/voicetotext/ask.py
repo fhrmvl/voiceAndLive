@@ -104,9 +104,38 @@ def strip_citations(text: str) -> str:
     return "\n".join(line.strip() for line in cleaned.splitlines()).strip()
 
 
+# 다른 문자권 글자 — 한자·일본어 가나 등. 작은 모델은 한국어 지시에도 중국어
+# 어휘(``召开``)를 섞는다. 한국어·라틴·숫자·보통 문장부호·공백만 남기고
+# 나머지를 걷어 내, 걷어낸 자리가 문장을 끊지 않게 붙인다(Issue #39 AC-1).
+_FOREIGN_SCRIPT = re.compile(
+    r"[^\uac00-\ud7a3\u1100-\u11ff\u3131-\u31630-9A-Za-z .,!?()~\-:;/&%$#@+=\[\]<>/^*_|`\"']"
+)
+
+
+def clean_korean(text: str) -> str:
+    """답변에서 한자·가나 등 다른 문자권 글자를 걷어낸다(Issue #39 AC-1).
+
+    ``"다음 주 월요일에 召开합니다."`` → ``"다음 주 월요일에 합니다."``
+    한국어(가야·거침)·라틴·숫자·보통 문장부호·공백은 그대로 둔다.
+    """
+    cleaned = _FOREIGN_SCRIPT.sub("", text or "")
+    return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+
+
 # 답을 문장으로 나눈다 — 인용부호 안의 마침표(``"1.2억."``)에서 자르지 않게
 # 따옴표 구간을 보호한다.
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?。？！])\s+")
+
+
+# 다른 문자권 글자(한자·가나 등) — 문장 안에 섞이면 그 문장을 통째로 뺀다(Issue #39).
+_FOREIGN_SCRIPT_ANY = re.compile(
+    r"[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uf900-\ufaff]"
+)
+
+
+def has_foreign_script(text: str) -> bool:
+    """한자·가나 등 한국어·라틴이 아닌 문자권 글자가 섞여 있는가."""
+    return bool(_FOREIGN_SCRIPT_ANY.search(text or ""))
 
 
 def drop_unsupported_sentences(answer: str, source: str) -> tuple[str, list[str]]:
@@ -121,19 +150,28 @@ def drop_unsupported_sentences(answer: str, source: str) -> tuple[str, list[str]
     text = (answer or "").strip()
     if not text:
         return text, []
+    # 정제 **이전**의 원문 문장 단위로 나눈다 — 다른 문자권 글자가 섞인 문장은
+    # 정제해도 뚫린 문장이 되므로, 그 문장은 통째로 뺀다(Issue #39 AC-1·AC-2).
     sentences = [part.strip() for part in _SENTENCE_SPLIT.split(text) if part.strip()]
     if not sentences:
         sentences = [text]
     kept: list[str] = []
     missing: list[str] = []
     for sentence in sentences:
-        offenders = unsupported_terms(sentence, source)
+        if has_foreign_script(sentence):
+            mixed = _FOREIGN_SCRIPT_ANY.findall(sentence)
+            missing.extend(w for w in mixed if w not in missing)
+            continue  # 다른 문자권 글자가 섞인 문장은 정제해도 뚫린다
+        cleaned = clean_korean(sentence)
+        if not cleaned:
+            continue
+        offenders = unsupported_terms(cleaned, source)
         if offenders:
             for term in offenders:
                 if term not in missing:
                     missing.append(term)
         else:
-            kept.append(sentence)
+            kept.append(cleaned)
     if not kept:
         # 모든 문장이 지어낸 값이었다 — 남길 문장이 없으니 답을 비우고, 뺀 말을
         # 돌려준다. 호출자가 "확인되지 않은 말만 있었다"고 표시한다.
@@ -177,7 +215,15 @@ class SentenceGate:
             ready, rest = parts[:-1], parts[-1]
         emitted: list[str] = []
         for part in ready:
-            sentence = strip_citations(part).strip()
+            raw_sentence = part.strip()
+            if not raw_sentence:
+                continue
+            if has_foreign_script(raw_sentence):
+                # 다른 문자권 글자가 섞인 문장은 정제해도 뚫린다 — 문장째 뺀다(#39).
+                if raw_sentence not in self.dropped:
+                    self.dropped.append(raw_sentence)
+                continue
+            sentence = clean_korean(strip_citations(raw_sentence)).strip()
             if not sentence:
                 continue
             offenders = unsupported_terms(sentence, self.source)
@@ -523,5 +569,7 @@ __all__ = [
     "keywords",
     "rank_segments",
     "drop_unsupported_sentences",
+    "clean_korean",
+    "has_foreign_script",
     "strip_citations",
 ]

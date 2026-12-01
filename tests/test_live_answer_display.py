@@ -9,8 +9,10 @@ from __future__ import annotations
 
 from voicetotext.ask import (
     SentenceGate,
+    clean_korean,
     drop_unsupported_sentences,
     evidence_block,
+    has_foreign_script,
     strip_citations,
 )
 
@@ -90,6 +92,42 @@ def test_gate_strips_citations_from_sentences():
     gate = SentenceGate(SOURCE)
     out = gate.feed("[1] 예산은 1.2억입니다. ")
     assert out == ["예산은 1.2억입니다."]
+
+
+# --------------------------------------------------------------- AC (Issue #39) 중국어 혼입 정제
+def test_has_foreign_script_detects_chinese():
+    assert has_foreign_script("다음 주 월요일에 召开합니다.")
+    assert not has_foreign_script("다음 주 월요일에 합니다.")
+    assert not has_foreign_script("회의를 합니다")
+
+
+def test_clean_korean_removes_mixed_in():
+    # 걷어 낸 자리도 자연스러운 한국어로 남는다.
+    assert clean_korean("다음 주 월요일에 召开합니다.") == "다음 주 월요일에 합니다."
+    # 한국어·라틴·숫자는 그대로.
+    assert clean_korean("예산은 1.2억입니다") == "예산은 1.2억입니다"
+
+
+def test_drop_sentence_with_foreign_script_is_removed():
+    # 섞인 문장은 정제해도 뚫린다 — 문장째 빼고, 섞인 글자를 알려 준다(AC-1·AC-2).
+    answer = "회의는 다음 주에 열립니다. 회의는 召开합니다."
+    kept, dropped = drop_unsupported_sentences(answer, "회의 다음 주")
+    assert "召开" not in kept
+    assert "회의는 다음 주에 열립니다." in kept
+    assert any("开" in d for d in dropped)
+
+
+def test_gate_drops_foreign_sentence_whole():
+    # 스트림에서도 중국어가 섞인 문장은 뚫리지 않고 통째로 빠진다(AC-2).
+    gate = SentenceGate("회의는 다음 주에 있습니다")
+    out = []
+    for token in ("회의는 다음 주에 있습니다. ", "회의는 召开합니다. "):
+        out.extend(gate.feed(token))
+    answer, dropped, _tail = gate.finish()
+    assert out == ["회의는 다음 주에 있습니다."]
+    assert answer == "회의는 다음 주에 있습니다."
+    assert "召开" not in answer
+    assert any("召开" in d for d in dropped)
 
 
 # --------------------------------------------------------------- 근거 블록
