@@ -30,7 +30,7 @@ _WAV = (
     + (16).to_bytes(2, "little") + b"data" + (320).to_bytes(4, "little") + b"\x00" * 320
 )
 
-_ANSWER = "예산은 1.2억으로 정했습니다. 다음 주에 발표합니다."
+_ANSWER = "회의를 시작합니다. 다음 주에 발표합니다."
 
 
 def _say_something(ws) -> None:
@@ -142,7 +142,7 @@ def test_sentence_frames_ordered_and_wav_200():
                     saw_audio = True  # 전체 합성 완료
         assert saw_done
         texts = [s["text"] for s in sentences]
-        assert texts == ["예산은 1.2억으로 정했습니다.", "다음 주에 발표합니다."]
+        assert texts == ["회의를 시작합니다.", "다음 주에 발표합니다."]
         assert [s["seq"] for s in sentences] == [0, 1]
         # 각 WAV가 200으로 온다
         for s in sentences:
@@ -150,11 +150,11 @@ def test_sentence_frames_ordered_and_wav_200():
             assert response.status_code == 200
             assert response.content.startswith(b"RIFF")
         # TTS는 문장 2개 + 전체 1개 = 3번(전체 합성은 병렬이라 도착 순서 변동 가능).
-        expected = ["예산은 1.2억으로 정했습니다.", "다음 주에 발표합니다.", _ANSWER]
+        expected = ["회의를 시작합니다.", "다음 주에 발표합니다.", _ANSWER]
         assert sorted(_FakeTTSHandler.got[-3:]) == sorted(expected)
         # 문장 두 개는 순서대로 — 앞 문장이 항상 먼저.
         sentence_texts = [t for t in _FakeTTSHandler.got if t in expected[:2]]
-        assert sentence_texts == ["예산은 1.2억으로 정했습니다.", "다음 주에 발표합니다."]
+        assert sentence_texts == ["회의를 시작합니다.", "다음 주에 발표합니다."]
     finally:
         server.shutdown()
 

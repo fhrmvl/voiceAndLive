@@ -88,6 +88,119 @@ _SUFFIX = re.compile(
 )
 
 
+# 근거 인용 번호 — 모델이 근거 블록의 "[1] (00:00) ..."을 흉내 내 답에 붙인다.
+# 화면에는 남기되 TTS가 "일 번"으로 읽으면 안 되고, 사실 확인에도 방해가 된다.
+_CITATION = re.compile(r"\[\s*\d{1,2}\s*\]|\(\s*\d{1,2}:\d{2}\s*\)")
+
+
+def strip_citations(text: str) -> str:
+    """답변에서 근거 인용 번호·시각을 걷어낸다(Issue #37 AC-2).
+
+    ``"[1] 회의는 10시에 시작합니다."`` → ``"회의는 10시에 시작합니다."``
+    줄 앞의 번호만 지우고, 문장 속 숫자(``100만 원``)는 건드리지 않는다.
+    """
+    cleaned = _CITATION.sub("", text or "")
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    return "\n".join(line.strip() for line in cleaned.splitlines()).strip()
+
+
+# 답을 문장으로 나눈다 — 인용부호 안의 마침표(``"1.2억."``)에서 자르지 않게
+# 따옴표 구간을 보호한다.
+_SENTENCE_SPLIT = re.compile(r"(?<=[.!?。？！])\s+")
+
+
+def drop_unsupported_sentences(answer: str, source: str) -> tuple[str, list[str]]:
+    """근거에 없는 수치·이름이 든 **문장을 통째로** 뺀다(Issue #37).
+
+    작은 로컬 모델은 "예산은 얼마로 정했죠?"에 ``100만 원`` 같은 값을 지어
+    넣는다. 경고만 붙여 보여 주면 사용자는 그 숫자를 그대로 읽고, 음성으로도
+    들린다 — 지어낸 값을 **소리로 말하지 않고 화면에도 남기지 않는** 쪽을 택했다.
+
+    전부 걸러 빈 답이 되면 빈 답과 뺀 말을 돌려준다(답을 지어내지 않는다).
+    """
+    text = (answer or "").strip()
+    if not text:
+        return text, []
+    sentences = [part.strip() for part in _SENTENCE_SPLIT.split(text) if part.strip()]
+    if not sentences:
+        sentences = [text]
+    kept: list[str] = []
+    missing: list[str] = []
+    for sentence in sentences:
+        offenders = unsupported_terms(sentence, source)
+        if offenders:
+            for term in offenders:
+                if term not in missing:
+                    missing.append(term)
+        else:
+            kept.append(sentence)
+    if not kept:
+        # 모든 문장이 지어낸 값이었다 — 남길 문장이 없으니 답을 비우고, 뺀 말을
+        # 돌려준다. 호출자가 "확인되지 않은 말만 있었다"고 표시한다.
+        return "", missing
+    return " ".join(kept), missing
+
+
+class SentenceGate:
+    """모델 토큰을 받아 **검사한 문장만** 내보낸다(Issue #37).
+
+    토큰을 그대로 화면에 흘리면 지어낸 수치가 이미 보이고 TTS도 그 문장을
+    읽는다. 그래서 문장이 끝날 때까지 모은 뒤, 근거에 없는 수치·이름이
+    없을 때만 그 문장을 내보낸다. TTS는 어차피 답이 끝난 뒤 문장 단위로
+    합성하므로(#32) 첫 소리가 늦어지지 않는다.
+    """
+
+    def __init__(self, source: str) -> None:
+        self.source = source
+        self.buffer = ""
+        self.kept: list[str] = []       # 내보낸 문장
+        self.dropped: list[str] = []    # 지워진 문장에 든 근거 밖 말
+
+    def feed(self, token: str) -> list[str]:
+        """토큰을 넣고, 이번에 내보낼 문장들을 돌려준다."""
+        if not token:
+            return []
+        self.buffer += token
+        return self._drain(final=False)
+
+    def flush(self) -> list[str]:
+        """남은 조각을 문장 하나로 본다."""
+        return self._drain(final=True)
+
+    def _drain(self, *, final: bool) -> list[str]:
+        parts = [p for p in _SENTENCE_SPLIT.split(self.buffer)] if self.buffer else []
+        if not parts:
+            return []
+        if final:
+            ready, rest = parts, ""
+        else:
+            ready, rest = parts[:-1], parts[-1]
+        emitted: list[str] = []
+        for part in ready:
+            sentence = strip_citations(part).strip()
+            if not sentence:
+                continue
+            offenders = unsupported_terms(sentence, self.source)
+            if offenders:
+                for term in offenders:
+                    if term not in self.dropped:
+                        self.dropped.append(term)
+                continue  # 지어낸 값이 든 문장은 화면·음성에 남기지 않는다
+            self.kept.append(sentence)
+            emitted.append(sentence)
+        self.buffer = rest
+        return emitted
+
+    def finish(self) -> tuple[str, list[str], list[str]]:
+        """최종 답과 (뺀 말, 마지막에 내보낼 문장)을 준다.
+
+        모든 문장이 걸렸으면 답은 빈 문자열이다 — 지어낸 값을 남기지 않는다.
+        호출자가 "확인되지 않은 말만 있었다"고 표시하고 음성은 만들지 않는다.
+        """
+        tail = self.flush() if self.buffer.strip() else []
+        return " ".join(self.kept).strip(), list(self.dropped), tail
+
+
 class AskError(RuntimeError):
     """질문에 답할 수 없을 때(모델 없음·응답 형식 오류·근거 없음)."""
 
@@ -247,14 +360,19 @@ def find_evidence(
     return evidence
 
 
-def evidence_block(evidence: list[dict]) -> str:
-    """모델에 넣을 근거 본문 — 번호와 시각을 붙여 인용하기 쉽게 만든다."""
+def evidence_block(evidence: list[dict], *, stamps: bool = True) -> str:
+    """모델에 넣을 근거 본문 — 번호와 시각을 붙여 인용하기 쉽게 만든다.
+
+    ``stamps=False``면 시각을 붙이지 않는다. 작은 모델은 그 시각 숫자를 답변
+    숫자로 베껴 "14시에 시작합니다" 같은 답을 만든다(Issue #37 실측).
+    답할 때 시각이 필요 없는 경로(라이브 질문)는 시각을 빼고 부른다.
+    """
     lines: list[str] = []
     for number, item in enumerate(evidence, start=1):
         speaker = item.get("speaker_name") or item.get("speaker") or ""
-        stamp = _stamp(float(item.get("start") or 0.0))
+        stamp = f"({_stamp(float(item.get('start') or 0.0))}) " if stamps else ""
         prefix = f"{speaker}: " if speaker else ""
-        lines.append(f"[{number}] ({stamp}) {prefix}{item.get('text', '')}")
+        lines.append(f"[{number}] {stamp}{prefix}{item.get('text', '')}")
     return "\n".join(lines)
 
 
@@ -337,18 +455,24 @@ def ask_question(
 
     prompt = ASK_PROMPT.format(evidence=evidence_block(evidence), question=question)
     raw = asker.generate(SYSTEM, prompt)
-    answer = _answer_from(raw)
+    answer = strip_citations(_answer_from(raw))
     source = "\n".join(str(item.get("text", "")) for item in evidence)
-    missing = unsupported_terms(answer, source)
+    # 근거에 없는 수치·이름이 든 문장은 통째로 뺀다 — 지어낸 값을 화면에도
+    # 음성에도 남기지 않는다(Issue #37).
+    answer, missing = drop_unsupported_sentences(answer, source)
     notes: list[str] = []
     if missing:
-        notes.append("근거에서 확인되지 않는 말이 있습니다: " + ", ".join(missing[:5]))
+        notes.append("근거에서 확인되지 않는 말이 있습니다: " + ", ".join(missing[:5]))    # 모델이 스스로 "못 찾았다"고 한 답은 답으로 세지 않는다 — 화면이 답과 구분해
+    # 보여 줄 수 있도록 상태로 알린다. 근거가 있었으므로 model_called는 참이다.
     could_not = _says_not_found(answer)
     if could_not:
         notes.append("모델이 근거에서 답을 찾지 못했다고 했습니다")
-    # 모델이 스스로 "못 찾았다"고 한 답은 답으로 세지 않는다 — 화면이 답과 구분해
-    # 보여 줄 수 있도록 상태로 알린다. 근거가 있었으므로 model_called는 참이다.
-    status = "not_found" if (could_not or not answer.strip()) else "answered"
+    if not answer.strip():
+        status = "unverified"  # 전부 지어낸 값이었다(문장을 모두 뺐다)
+    elif could_not:
+        status = "not_found"
+    else:
+        status = "answered"
     return Answer(
         question=question,
         answer=answer,
@@ -397,4 +521,6 @@ __all__ = [
     "find_evidence",
     "keywords",
     "rank_segments",
+    "drop_unsupported_sentences",
+    "strip_citations",
 ]

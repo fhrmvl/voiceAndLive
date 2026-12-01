@@ -24,13 +24,18 @@ from test_stream import FakeEngine, silence_pcm, tone_pcm
 
 
 class FakeAsker:
-    """토큰을 나눠 뱉는 가짜 답변 모델 — 지연이 없는 것을 포함해 스트리밍 자체를 모사한다."""
+    """토큰을 나눠 뱉는 가짜 답변 모델 — 지연이 없는 것을 포함해 스트리밍 자체를 모사한다.
+
+    기본 답은 **근거 문장**(``회의를 시작합니다``)에 있는 말만 쓴다. Issue #37부터
+    근거에 없는 수치가 든 문장은 답에서 빠지므로, 근거 밖 숫자를 쓰면 답이 비어
+    테스트가 흔들린다.
+    """
 
     name = "fake"
     model = "fake-model"
     calls = 0
 
-    def __init__(self, tokens=("예산은", " 1.2억으로", " 정해졌습니다.")):
+    def __init__(self, tokens=("회의를", " 시작합니다.")):
         self.tokens = list(tokens)
 
     def stream_generate(self, system, prompt):
@@ -75,8 +80,24 @@ def _drain_until(ws, types, timeout=5.0):
 # ----------------------------------------------------------------- AC-1
 
 
-def test_live_answer_streams_token_by_token():
-    asker = FakeAsker()
+def test_live_answer_streams_sentence_by_sentence():
+    """문장이 끝날 때마다 delta가 나간다(Issue #37 이후 단위는 토큰이 아니라 문장).
+
+    지어낸 수치가 든 문장을 걸러 내려면 문장이 완성될 때까지 모아야 한다. 대신
+    문장 단위로 바로 내보내므로 답이 전부 끝나기 전에 화면에 뜨기 시작한다.
+    """
+
+    class TwoSentences:
+        name = "fake"
+        model = "fake-model"
+        calls = 0
+
+        def stream_generate(self, system, prompt):
+            type(self).calls += 1
+            for token in ("회의를 ", "시작합니다. ", "다음 주에 ", "확정합니다."):
+                yield token
+
+    asker = TwoSentences()
     client = live_client(asker)
     with client.websocket_connect("/stream") as ws:
         ws.send_json({"session_id": None})
@@ -86,9 +107,11 @@ def test_live_answer_streams_token_by_token():
         ws.send_json({"type": "ask", "question": "회의 언제 시작했지?"})
         first = _drain_until(ws, {"answer_evidence", "answer_delta", "answer_done"})
         assert first["type"] in {"answer_evidence", "answer_delta"}
-        # 토큰이 **하나씩** 나눠 온다 — 한 덩어리가 아니라
         text = ""
         deltas = 0
+        if first["type"] == "answer_delta":
+            deltas = 1
+            text = first["text"]
         while True:
             message = ws.receive_json()
             if message["type"] == "answer_delta":
@@ -96,10 +119,41 @@ def test_live_answer_streams_token_by_token():
                 text += message["text"]
             elif message["type"] == "answer_done":
                 assert message["status"] == "answered"
-                assert message["answer"] == text == "예산은 1.2억으로 정해졌습니다."
+                assert message["answer"] == text.strip()
                 break
-        assert deltas == 3  # 세 토큰이 세 프레임에 나눠 도착(AC-1)
+        assert deltas == 2  # 문장 둘이 두 프레임에 나뉘어 도착
     assert asker.calls == 1
+
+
+def test_live_answer_drops_sentences_with_invented_numbers():
+    """근거에 없는 수치가 든 문장은 화면·음성 어디에도 나가지 않는다(Issue #37)."""
+
+    class Invents:
+        name = "fake"
+        model = "fake-model"
+
+        def stream_generate(self, system, prompt):
+            # "1.2억"은 근거에 있지만 "3억"은 지어낸 값이다.
+            for token in ("예산은 1.2억입니다. ", "다음 분기는 5억으로 늘립니다. "):
+                yield token
+
+    client = live_client(Invents())
+    with client.websocket_connect("/stream") as ws:
+        ws.send_json({"session_id": None})
+        assert ws.receive_json()["type"] == "ready"
+        _say_something(ws)
+        ws.send_json({"type": "ask", "question": "회의 언제 시작했지?"})
+        first = _drain_until(ws, {"answer_evidence", "answer_delta"})
+        streamed = first["text"] if first["type"] == "answer_delta" else ""
+        while True:
+            message = ws.receive_json()
+            if message["type"] == "answer_delta":
+                streamed += message["text"]
+            elif message["type"] == "answer_done":
+                assert "5억" not in message["answer"]
+                assert "5억" not in streamed
+                assert message["unsupported"], "뺀 말을 알려 주지 않았다"
+                break
 
 
 def test_live_answer_without_streaming_backend_falls_back():
@@ -159,9 +213,9 @@ def test_live_answer_does_not_block_audio():
 
     class SlowAsker(FakeAsker):
         def stream_generate(self, system, prompt):
-            yield "느린"
+            yield "느린 답입니다. "  # 문장 하나가 끝나 delta로 먼저 나간다
             time.sleep(0.8)  # 모델이 시간을 쓴다 — 그 사이 오디오가 들어온다
-            yield " 답"
+            yield "두 번째입니다. "
 
     client = live_client(SlowAsker())
     with client.websocket_connect("/stream") as ws:
