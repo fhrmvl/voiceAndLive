@@ -66,7 +66,10 @@ class _FakeTTSHandler(BaseHTTPRequestHandler):
             # 실제 say와 같게 **길이에 비례**한 지연 — 전체 합성(긴 텍스트)은
             # 문장 합성(짧은)보다 분명히 더 느리다. 그래서 "첫 문장이 먼저"
             # 특성이 스케줄링 경합 없이 실제로 드러난다.
-            time.sleep(type(self).delay * max(1, len(text)) // 16)
+            # 정수 나눗셈(//)을 쓰면 짧은 텍스트에서 0초가 돼 CI처럼 빠른
+            # 환경에서 두 프레임이 같은 시각에 와 순서가 뒤집힌다(2026-12-01
+            # pipeline #898 실패) — 실수 연산으로 최소 지연을 보장한다.
+            time.sleep(max(0.05, type(self).delay * max(1, len(text)) / 16.0))
         self.send_response(200)
         self.send_header("content-type", "audio/wav")
         self.send_header("content-length", str(len(_WAV)))
