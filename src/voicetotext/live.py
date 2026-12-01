@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .ask import SentenceGate, evidence_block, rank_segments, strip_citations
+from .ask import SentenceGate, clean_korean, evidence_block, rank_segments, strip_citations
 from .config import Settings
 from .summarize import SummaryError, build_summarizer
 
@@ -188,7 +188,7 @@ class LiveAnswerer:
             raise
         except Exception as exc:  # noqa: BLE001
             raise AskRejected(f"답변 모델 오류: {exc}") from exc
-        answer = strip_citations("".join(parts))
+        answer = clean_korean(strip_citations("".join(parts)))
         if not answer.strip():
             raise AskRejected("모델이 빈 응답을 주었습니다")
         yield "done", LiveAnswer(
