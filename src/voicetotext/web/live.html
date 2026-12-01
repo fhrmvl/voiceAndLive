@@ -34,6 +34,9 @@
           white-space: pre-wrap; }
   .body.draft { color: #888; }
   .body .tts { color: var(--ok); font-size: 12px; margin-top: 4px; }
+  .body .warn { color: #b7791f; font-size: 12px; margin-top: 6px;
+                border-top: 1px dashed var(--line); padding-top: 6px; }
+  .body.unverified { border-color: #b7791f; }
 
   .empty { color: #888; text-align: center; padding: 40px 16px; }
 </style>
@@ -193,7 +196,29 @@ function onFrame(f) {
   }
   if (f.type === "answer_done") {
     const b = document.getElementById("ans-" + f.id);
-    if (b && !f.answer) b.textContent = "(답을 찾지 못했어요)";
+    if (!b) return;
+    if (!f.answer) {
+      // 전부 지어낸 값으로 걸러졌으면 뺀 말을 알려 준다(Issue #37).
+      b.textContent = (f.unsupported && f.unsupported.length)
+        ? "(근거에서 확인되는 내용이 없어 답을 만들지 못했습니다)"
+        : "(답을 찾지 못했어요)";
+      if (f.unsupported && f.unsupported.length) {
+        const w = el("div", "⚠ 회의에서 확인되지 않은 말: " + f.unsupported.slice(0, 5).join(", "));
+        w.className = "warn";
+        b.append(w);
+      }
+      return;
+    }
+    // 서버가 확인되지 않은 값이 든 문장을 걷어냈다(Issue #37) — 무엇을 뺐는지
+    // 말해 준다. 조용히 지우면 답이 왜 짧은지 알 수 없다.
+    if (f.unsupported && f.unsupported.length) {
+      const w = el("div", "⚠ 회의에서 확인되지 않은 말이 있어 문장을 뺐습니다: " +
+                      f.unsupported.slice(0, 5).join(", "));
+      w.className = "warn";
+      b.append(w);
+      // 답 전체가 걸러졌으면(b.textContent가 비었으면) 원문이 그대로 온 경우다.
+      b.classList.add("unverified");
+    }
     return;
   }
   if (f.type === "answer_audio") {
