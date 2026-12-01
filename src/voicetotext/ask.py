@@ -462,7 +462,8 @@ def ask_question(
     answer, missing = drop_unsupported_sentences(answer, source)
     notes: list[str] = []
     if missing:
-        notes.append("근거에서 확인되지 않는 말이 있습니다: " + ", ".join(missing[:5]))    # 모델이 스스로 "못 찾았다"고 한 답은 답으로 세지 않는다 — 화면이 답과 구분해
+        notes.append("근거에서 확인되지 않는 말이 있습니다: " + ", ".join(missing[:5]))
+    # 모델이 스스로 "못 찾았다"고 한 답은 답으로 세지 않는다 — 화면이 답과 구분해
     # 보여 줄 수 있도록 상태로 알린다. 근거가 있었으므로 model_called는 참이다.
     could_not = _says_not_found(answer)
     if could_not:

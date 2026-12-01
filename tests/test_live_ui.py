@@ -29,7 +29,8 @@ def test_live_page_is_served():
     # 질문 입력 대신 마이크 하나로 대화한다(Issue #34).
     assert 'id="q"' not in html
     assert 'id="mic"' in html
-    assert "JSON.stringify({ session_id: sessionId })" in html  # hello를 먼저 보낸다
+    # hello를 먼저 보낸다 — 서버가 요구하는 첫 메시지다. 모드도 함께 보낸다(Issue #38).
+    assert 'JSON.stringify({ session_id: sessionId, mode: liveMode })' in html
 
 
 def test_live_page_warns_on_insecure_origin():
