@@ -1472,9 +1472,11 @@ def create_app(
             for t in list(tts_tasks):
                 t.cancel()  # 남은 합성(문장·전체)은 연결이 끊겼으니 더 안 한다
             # 연결이 끊겨도 세션의 확정 전사문은 남는다(재연결 시 이어 받는다).
+            # 이미 끊긴 소켓의 close()는 RuntimeError 또는 WebSocketDisconnect
+            # (1006)를 던진다 — 정상 종료 경로이므로 조용히 넘긴다.
             try:
                 await websocket.close()
-            except RuntimeError:
+            except (RuntimeError, WebSocketDisconnect):
                 pass
 
     return app
