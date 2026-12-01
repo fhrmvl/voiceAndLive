@@ -85,6 +85,33 @@ function turn(who, whoText) {
 }
 function setStatus(cls, text) { statusEl.className = cls; statusEl.textContent = text; }
 
+// 문장 단위 TTS 재생 큐(Issue #32) — id마다 도착 순서대로 문장 WAV를 재생한다.
+// answer_interrupted가 오면 큐와 재생을 멈춘다.
+const playQ = {};
+function ttsLine(taskId) {
+  const b = document.getElementById("ans-" + taskId);
+  if (!b) return null;
+  let n = b.querySelector(".tts");
+  if (!n) { n = el("div", ""); n.className = "tts"; b.append(n); }
+  return n;
+}
+function playNext(taskId) {
+  const q = playQ[taskId];
+  if (!q) return;
+  if (q.playing) return;
+  const url = q.queue.shift();
+  if (!url) { if (q.node) q.node.textContent = "▶ 음성 답변"; return; }
+  q.playing = true;
+  if (q.node) q.node.textContent = "▶ 재생 중… (다음: " + q.queue.length + ")";
+  const audio = new Audio(url);
+  audio.onended = audio.onerror = () => {
+    q.playing = false;
+    if (q.interrupted) { if (q.node) q.node.textContent = "■ 재생 중단"; delete playQ[taskId]; return; }
+    playNext(taskId);
+  };
+  audio.play().catch(() => { q.playing = false; playNext(taskId); });
+}
+
 function connect() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
   ws = new WebSocket(`${proto}://${location.host}/stream`);
@@ -130,6 +157,10 @@ function onFrame(f) {
     return;
   }
   if (f.type === "answer_audio") {
+    // 문장 단위 TTS(#32)를 쓰고 있으면 전체 WAV는 재생하지 않는다(중복 방지) —
+    // 문장 큐가 이미 이 답변의 음성을 맡고 있다. 문장이 없는 클라이언트는 그대로
+    // 전체 WAV를 재생한다(호환).
+    if (playQ[f.id]) return;
     const b = document.getElementById("ans-" + f.id);
     if (b) {
       const n = el("div", "▶ 음성 답변 재생 중…"); n.className = "tts"; b.append(n);
@@ -137,6 +168,20 @@ function onFrame(f) {
       audio.onended = () => { if (n) n.textContent = "▶ 음성 답변"; };
       audio.play().catch(() => {});
     }
+    return;
+  }
+  if (f.type === "answer_sentence") {
+    // 문장 단위 TTS — 도착 순서대로 큐에 넣어 앞 문장이 먼저 재생(첫 소리 앞당김).
+    if (!playQ[f.id]) playQ[f.id] = { queue: [], playing: false, interrupted: false, node: ttsLine(f.id) };
+    playQ[f.id].queue.push(f.url);
+    playNext(f.id);
+    return;
+  }
+  if (f.type === "answer_interrupted") {
+    // 사용자가 말을 해서 재생을 중단했다 — 큐·재생을 멈춘다.
+    if (playQ[f.id]) { playQ[f.id].interrupted = true; playQ[f.id].queue.length = 0; if (playQ[f.id].node) playQ[f.id].node.textContent = "■ 재생 중단"; }
+    const b = document.getElementById("ans-" + f.id);
+    if (b) { const n = b.querySelector(".tts"); if (n) n.textContent = "■ 재생 중단 (말씀에)"; else { const d = el("div", "■ 재생 중단 (말씀에)"); d.className = "tts"; b.append(d); } }
     return;
   }
   if (f.type === "tts_error") {

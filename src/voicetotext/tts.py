@@ -42,6 +42,22 @@ class TTSError(RuntimeError):
     """음성 합성을 할 수 없을 때(엔진 없음, 실패, 비로컬 주소)."""
 
 
+def split_sentences(text: str) -> list[str]:
+    """텍스트를 TTS 단위(문장)로 나눈다(Issue #32).
+
+    마침표 계열(.!?…~。)뒤 공백·개행으로 먼저 나눈다. 그래서 안 쪼개지면
+    쉼표 계열(, , ;)에서 두 번째로 자른다 — 첫 청이 빨라져야 하므로
+    마침표가 없는 긴 답도 최대한 앞단으로 끊는다.
+    """
+    text = (text or "").strip()
+    if not text:
+        return []
+    parts = [p.strip() for p in re.split(r"(?<=[.!?…~。])\s+|\n+", text) if p.strip()]
+    if len(parts) < 2:
+        parts = [p.strip() for p in re.split(r"(?<=,|,|;|;)\s+", text) if p.strip()]
+    return parts or [text]
+
+
 def check_tts_url(url: str) -> str:
     """TTS 서버 주소가 이 컴퓨터를 가리키는지 확인한다(AC-3)."""
     raw = (url or "").strip()
