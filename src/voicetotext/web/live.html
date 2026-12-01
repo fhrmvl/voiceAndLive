@@ -99,6 +99,16 @@ function askMode() { return liveMode === "chat"; }
 // 문장 단위 TTS 재생 큐(Issue #32) — id마다 도착 순서대로 문장 WAV를 재생한다.
 // answer_interrupted가 오면 큐와 재생을 멈춘다.
 const playQ = {};
+// 재생 중인가 — 재생 중에는 마이크 전송을 멈춰 TTS 소리가 다시 전사·질문에
+// 섞이지 않게 한다(Issue #40 AC-1). 사용자가 실제로 말하면(barge-in) 재생을
+// 중단하고 전송을 재개한다(AC-2).
+function isPlaying() {
+  for (const id of Object.keys(playQ)) {
+    const q = playQ[id];
+    if (q && (q.playing || q.audio)) return true;
+  }
+  return false;
+}
 // 중단된 답변 id — 이 뒤에 도착하는 문장 조각은 재생하지 않는다(Issue #36 AC-2).
 const interruptedIds = new Set();
 function ttsLine(taskId) {
@@ -337,9 +347,36 @@ async function startMic() {
   proc = audioCtx.createScriptProcessor(4096, 1, 1);
   src.connect(proc);
   proc.connect(audioCtx.destination); // Chrome은 destination 연결 없이는 콜백이 안 도는 경우 있음
+  // 재생 중에는 마이크 전송을 멈춰 TTS 소리가 다시 전사·질문에 섞이지 않게
+  // 한다(Issue #40 AC-1). 사용자가 실제로 말하면(barge-in) 임계값 이상의
+  // 소리가 2개 프레임 연속으로 들어오면 재생을 중단하고 전송을 재개한다(AC-2).
+  const BARGE_IN_RMS = 0.05;  // -26 dBFS
+  let bargeInCount = 0;
   proc.onaudioprocess = (ev) => {
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     const f = ev.inputBuffer.getChannelData(0);
+
+    // RMS — 재생 중 사용자 말 감지(Issue #40 AC-2)
+    let sum = 0;
+    for (let i = 0; i < f.length; i++) sum += f[i] * f[i];
+    const rms = Math.sqrt(sum / f.length);
+
+    if (isPlaying()) {
+      if (rms > BARGE_IN_RMS) {
+        if (++bargeInCount >= 2) {
+          // barge-in — 재생 중단 후 send 재개(Issue #40 AC-2)
+          bargeInCount = 0;
+          for (const id of Object.keys(playQ)) stopTaskPlayback(id);
+        } else {
+          return;  // barge-in 확인 중 — 아직 send 안 함
+        }
+      } else {
+        bargeInCount = 0;
+        return;  // TTS 자기 소리 — send 안 함(Issue #40 AC-1)
+      }
+    }
+    bargeInCount = 0;
+
     const i16 = new Int16Array(f.length);
     for (let i = 0; i < f.length; i++) {
       const s = Math.max(-1, Math.min(1, f[i]));
