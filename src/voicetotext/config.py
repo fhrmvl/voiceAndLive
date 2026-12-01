@@ -200,6 +200,11 @@ class Settings:
     # 것부터 지운다. 0이면 해당 상한은 없다.
     tts_max_files: int = field(default_factory=partial(_int, "VT_TTS_MAX_FILES", 100))
     tts_max_mb: float = field(default_factory=partial(_float, "VT_TTS_MAX_MB", 64))
+    # 실시간 대화 침묵 감지(Issue #31): 마지막 오디오 이후 이 초를 침묵하면
+    # 마지막 확정 전사를 자동으로 질문한다. 0이면 끔(기존 동작: 명시적 ask만).
+    live_auto_ask_s: float = field(
+        default_factory=partial(_float, "VT_LIVE_AUTO_ASK_S", 3.0)
+    )
     # 웹훅(무료 연동 경로): 받는 쪽은 자체 서버·무료 엔드포인트. 비우면 웹훅 연동은 꾾진다.
     webhook_url: str = field(default_factory=partial(_env, "VT_WEBHOOK_URL", ""))
     webhook_timeout: float = field(
