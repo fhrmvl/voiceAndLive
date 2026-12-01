@@ -26,7 +26,10 @@ def test_live_page_is_served():
     html = res.text
     assert "getUserMedia" in html
     assert "/stream" in html
-    assert 'id="q"' in html
+    # 질문 입력 대신 마이크 하나로 대화한다(Issue #34).
+    assert 'id="q"' not in html
+    assert 'id="mic"' in html
+    assert "JSON.stringify({ session_id: sessionId })" in html  # hello를 먼저 보낸다
 
 
 def test_live_page_has_no_external_resources():
