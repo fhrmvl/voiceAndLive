@@ -476,7 +476,7 @@ class OllamaSummarizer:
 
     def __init__(
         self,
-        model: str = "qwen2.5:1.5b-instruct",
+        model: str = "qwen2.5:7b",
         *,
         url: str = "http://127.0.0.1:11434",
         timeout: float = 300.0,
@@ -600,7 +600,7 @@ def build_summarizer(settings) -> Summarizer:
     name = (getattr(settings, "summarizer", "") or "").strip().lower()
     if name in {"", "none", "off"}:
         raise SummaryError("요약기가 꺼져 있습니다(VT_SUMMARIZER)")
-    model = getattr(settings, "summarize_model", "") or "qwen2.5:1.5b-instruct"
+    model = getattr(settings, "summarize_model", "") or "qwen2.5:7b"
     timeout = float(getattr(settings, "summarize_timeout", 300.0))
     if name == "ollama":
         return OllamaSummarizer(
