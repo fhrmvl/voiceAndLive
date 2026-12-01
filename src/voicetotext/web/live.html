@@ -35,37 +35,30 @@
   .body.draft { color: #888; }
   .body .tts { color: var(--ok); font-size: 12px; margin-top: 4px; }
 
-  footer { border-top: 1px solid var(--line); padding: 10px 16px; display: flex; gap: 8px;
-           max-width: 860px; width: 100%; margin: 0 auto; }
-  input { flex: 1; font: inherit; padding: 8px 12px; border-radius: 8px;
-          border: 1px solid var(--line); background: Canvas; color: inherit; }
   .empty { color: #888; text-align: center; padding: 40px 16px; }
 </style>
 </head>
 <body>
 <header>
   <h1>실시간 대화</h1>
-  <span id="status" class="off">마이크를 켜세요</span>
+  <span id="status" class="off">대화를 시작하려면 오른쪽 버튼을 누르세요</span>
   <span class="grow"></span>
   <span id="sess" class="muted"></span>
-  <button id="mic">마이크 켜기</button>
+  <button id="mic" class="primary">대화 시작</button>
 </header>
 
 <main id="log">
-  <div id="empty" class="empty">말하면 전사가 여기 나타납니다. 아래 상자에 질문을 입력하면
-    답변이 스트리밍되고 음성으로 재생됩니다.</div>
+  <div id="empty" class="empty">위의 “대화 시작”을 누르고 말하세요. 말을 마치면 잠시 뒤
+    자동으로 답하고, 답변은 음성으로 재생됩니다. 재생 중에 다시 말하면 멈춥니다.</div>
 </main>
-
-<footer>
-  <input id="q" placeholder="질문 (Enter) — 예: 지금까지 핵심은?" autocomplete="off">
-  <button id="send" class="primary" disabled>질문</button>
-</footer>
 
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
 const log = $("log"), empty = $("empty"), statusEl = $("status");
 let ws = null, audioCtx = null, proc = null, stream = null, micOn = false;
+// 새로 고침해도 이어 전사하려고 세션 id를 기억한다(없으면 서버가 새로 만든다).
+let sessionId = sessionStorage.getItem("votx.session") || null;
 
 function el(cls, text) {
   const d = document.createElement("div");
@@ -116,23 +109,34 @@ function connect() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
   ws = new WebSocket(`${proto}://${location.host}/stream`);
   ws.binaryType = "arraybuffer";
-  ws.onopen = () => { $("send").disabled = false; if (micOn) startMic(); };
+  ws.onopen = () => {
+    // 서버는 클라이언트의 hello(JSON)를 먼저 받아 세션을 연다 — 보내지 않으면
+    // ready가 오지 않고 오디오도 처리되지 않는다.
+    ws.send(JSON.stringify({ session_id: sessionId }));
+    $("mic").disabled = false;
+    if (micOn) startMic();
+  };
   ws.onmessage = (ev) => onFrame(JSON.parse(ev.data));
   ws.onclose = () => { if (micOn) { setStatus("err", "연결 끊김 — 다시 열면 이어집니다"); } };
   ws.onerror = () => { setStatus("err", "연결 오류"); };
 }
 
 function onFrame(f) {
-  if (f.type === "ready") { $("sess").textContent = f.session_id || ""; return; }
+  if (f.type === "ready") {
+    sessionId = f.session_id || null;
+    if (sessionId) sessionStorage.setItem("votx.session", sessionId);
+    $("sess").textContent = sessionId || "";
+    return;
+  }
   if (f.type === "interim") {
     let d = $("draft");
+    if (!f.text) { d?.parentElement?.remove(); return; }  // 빈 초안은 남기지 않는다
     if (!d) { d = turn("me", "나 (말하는 중)"); d.classList.add("draft"); d.id = "draft"; }
     d.textContent = f.text;
     return;
   }
   if (f.type === "final") {
-    const d = $("draft");
-    if (d && d.textContent) d.remove(); else d?.remove();
+    $("draft")?.parentElement?.remove();   // 초안(말하는 중)은 확정본으로 교체
     if (f.segment && f.segment.text) turn("me", "나").textContent = f.segment.text;
     return;
   }
@@ -220,27 +224,23 @@ async function startMic() {
     ws.send(i16.buffer);
   };
   setStatus("on", "● 들리고 있습니다");
-  $("mic").textContent = "마이크 끄기";
+  $("mic").textContent = "대화 멈추기";
 }
 function stopMic() {
   if (proc) { proc.onaudioprocess = null; proc.disconnect(); proc = null; }
   if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
   micOn = false;
   setStatus("off", "마이크 꺼짐 — 다시 켜면 이어 전사합니다");
-  $("mic").textContent = "마이크 켜기";
+  $("mic").textContent = "대화 시작";
 }
 
-$("mic").onclick = () => { micOn ? stopMic() : (micOn = true, setStatus("off", "마이크 켜는 중…"), startMic()); };
-
-function ask() {
-  const q = $("q").value.trim();
-  if (!q || !ws || ws.readyState !== WebSocket.OPEN) return;
-  turn("me", "질문").textContent = q;
-  ws.send(JSON.stringify({ type: "ask", question: q }));
-  $("q").value = "";
-}
-$("send").onclick = ask;
-$("q").addEventListener("keydown", (e) => { if (e.key === "Enter") ask(); });
+$("mic").onclick = () => {
+  if (micOn) { stopMic(); return; }
+  micOn = true;
+  setStatus("off", "마이크 켜는 중…");
+  if (ws && ws.readyState === WebSocket.OPEN) startMic();
+  else connect();  // 아직 연결 전이면 연결되면 startMic이 불린다
+};
 
 connect();
 </script>
