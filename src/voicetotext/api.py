@@ -1148,6 +1148,10 @@ def create_app(
         interrupted_answers: set[str] = set()
         # 새 답변 시작 시 이전 답변을 중단시킨 프레임 전송 태스크들(Issue #36).
         interrupt_tasks: set[asyncio.Task] = set()
+        # 답변 모드(Issue #38): 회의 근거(evidence) / 자유 대화(chat).
+        # hello에서 정하고, 이후 ``ask`` 메시지가 모드를 바꿀 수 있다.
+        live_mode = "evidence"
+        chat_history: list[dict] = []  # 자유 대화 모드의 앞뒤 말
         auto_ask_stop = asyncio.Event()
         watcher: asyncio.Task | None = None
         try:
@@ -1159,6 +1163,9 @@ def create_app(
                 await websocket.close(code=1008)
                 return
             session = sessions.get_or_create(hello.get("session_id"), requested)
+            from .live import normalize_mode
+
+            live_mode = normalize_mode(hello.get("mode"))
             try:
                 active = get_stream_engine()
             except MediaError as exc:
@@ -1174,6 +1181,7 @@ def create_app(
                     "text": session.transcript(),
                     "language": session.language,
                     "detection_skipped": session.detection_skipped,
+                    "mode": live_mode,
                 }
             )
 
@@ -1319,7 +1327,10 @@ def create_app(
                 segments = [s.as_dict() for s in sess.segments]
 
                 try:
-                    gen = answerer.answer(question, segments)
+                    # 모드는 세션 상태에 맞춰 매번 읽는다 — 도중에 바뀔 수 있다.
+                    gen = answerer.answer(
+                        question, segments, mode=live_mode, history=list(chat_history)
+                    )
                     while True:
                         # 생성기는 **스레드**에서 다음 이벤트 하나씩 꺼낸다 —
                         # 그래야 모델이 토큰을 뱉는 대로 그 즉시 프레임이 나간다
@@ -1334,6 +1345,10 @@ def create_app(
                             await send({"type": "answer_delta", "id": task_id, "text": value, **mark})
                         elif kind == "done":
                             await send({"type": "answer_done", "id": task_id, **value.as_dict(), **mark})
+                            # 자유 대화 모드는 앞뒤 말을 기억한다 — 다음 답이 흐름을
+                            # 이어 가려면 방금 한 말과 방금 한 답이 필요하다.
+                            if live_mode == "chat" and value.status == "answered" and value.answer:
+                                chat_history.append({"role": "assistant", "text": value.answer})
                             # 답을 음성으로 — **문장 단위로** 합성해 앞 문장이 먼저
                             # 도착한다(Issue #32). 전체 합성(answer_audio)도
                             # 병렬로 유지해 기존 클라이언트는 그대로 동작한다.
@@ -1403,6 +1418,10 @@ def create_app(
 
             async def maybe_auto_ask() -> None:
                 nonlocal auto_ask_fired_for
+                # 자유 대화 모드(Issue #38)에서는 전사를 **질문으로 삼는다** —
+                # 말을 마치면 그 말이 대화 턴이 되어 바로 답한다. 회의 근거
+                # 모드에서도 같은 침묵 감지를 쓰지만, 그때 답은 전사 안에서만
+                # 고른다(질문이 아니라 근거를 찾는 일).
                 if auto_ask_s <= 0 or last_audio_at is None or vad_speaking:
                     return  # 꺼짐 · 소리 없었음 · 지금 말하는 중
                 text = last_final_text
@@ -1414,6 +1433,8 @@ def create_app(
                     return
                 auto_ask_fired_for = text
                 await send({"type": "auto_ask", "question": text})
+                if live_mode == "chat":
+                    chat_history.append({"role": "user", "text": text})
                 start_answer(text, auto_ask=True)
 
             async def auto_ask_watch() -> None:
@@ -1472,11 +1493,24 @@ def create_app(
                         except json.JSONDecodeError:
                             await send({"type": "error", "detail": "텍스트는 JSON(ask)이거나 stop이어야 합니다"})
                             continue
+                        if body.get("type") == "mode":
+                            # 화면이 모드를 바꾸면 즉시 알려 준다(Issue #38). hello는
+                            # 연결 때 한 번만 가므로, 이 경로가 없으면 도중에
+                            # 바꿔도 다음 발화부터 적용되지 않는다.
+                            live_mode = normalize_mode(body.get("mode"))
+                            auto_ask_fired_for = None  # 새 모드로 같은 말도 다시 답한다
+                            await send({"type": "mode", "mode": live_mode})
+                            continue
                         if body.get("type") == "ask":
                             question = str(body.get("question") or "").strip()
                             if not question:
                                 await send({"type": "error", "detail": "질문이 비어 있습니다"})
                                 continue
+                            if body.get("mode") is not None:
+                                live_mode = normalize_mode(body.get("mode"))
+                                await send({"type": "mode", "mode": live_mode})
+                            if live_mode == "chat":
+                                chat_history.append({"role": "user", "text": question})
                             start_answer(question)
 
             auto_ask_stop.set()
