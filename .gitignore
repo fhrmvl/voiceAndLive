@@ -10,3 +10,6 @@ dist/
 # MR 본문 임시 파일
 mr-*-body.md
 mr-main-body.md
+
+# 로컬 HTTPS 실험용 인증서(커밋 금지)
+.certs/
