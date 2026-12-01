@@ -32,6 +32,18 @@ def test_live_page_is_served():
     assert "JSON.stringify({ session_id: sessionId })" in html  # hello를 먼저 보낸다
 
 
+def test_live_page_warns_on_insecure_origin():
+    """비보안 출처에서는 getUserMedia 대신 이유·해결책을 안내한다(Issue #35 AC-1)."""
+    client = TestClient(create_app(settings=Settings(work_dir="/tmp/voicetotext-test", vad="energy")))
+    html = client.get("/live").text
+    # isSecureContext를 보고 먼저 걸러낸다 — getUserMedia 앞에서.
+    assert "window.isSecureContext" in html
+    blocked = html.index("isSecureContext")
+    assert blocked < html.index("navigator.mediaDevices.getUserMedia")
+    assert "보안 출처가 아니라" in html
+    assert "https://" in html  # 해결책을 준다
+
+
 def test_live_page_has_no_external_resources():
     client = TestClient(create_app(settings=Settings(work_dir="/tmp/voicetotext-test", vad="energy")))
     html = client.get("/live").text

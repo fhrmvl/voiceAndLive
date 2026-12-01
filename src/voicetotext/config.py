@@ -210,3 +210,11 @@ class Settings:
     webhook_timeout: float = field(
         default_factory=partial(_float, "VT_WEBHOOK_TIMEOUT", 5.0)
     )
+    # 로컬 HTTPS(Issue #35) — 브라우저는 localhost가 아닌 출처에서 마이크를
+    # 막는다. 두 변수를 **모두** 주면 HTTPS로 뜨고, 비우면 지금처럼 HTTP다.
+    # 인증서 경로가 틀리면 기동 시 분명한 오류로 멈춘다(tls.ssl_options).
+    tls_cert: str = field(default_factory=partial(_env, "VT_TLS_CERT", ""))
+    tls_key: str = field(default_factory=partial(_env, "VT_TLS_KEY", ""))
+    # 기동 주소 — 다른 기기(폰)에서 접속하려면 0.0.0.0으로 넓힌다.
+    host: str = field(default_factory=partial(_env, "VT_HOST", "127.0.0.1"))
+    port: int = field(default_factory=partial(_int, "VT_PORT", 8000))
