@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-PAGES = {"index.html", "editor.html", "library.html", "shared.html"}
+PAGES = {"index.html", "editor.html", "library.html", "shared.html", "live.html"}
 
 
 class PageError(LookupError):

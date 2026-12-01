@@ -941,6 +941,13 @@ def create_app(
         )
         return {"query": q, "items": [hit.as_dict() for hit in hits], "total": len(hits)}
 
+    @app.get("/live", response_class=HTMLResponse)
+    def live_page():
+        """실시간 대화 화면(Issue #30) — 브라우저 마이크 → 전사·질문·음성 답변."""
+        from .web import page
+
+        return page("live.html")
+
     @app.get("/library", response_class=HTMLResponse)
     def library_page():
         """기록 목록·검색 화면."""
