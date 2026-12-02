@@ -32,7 +32,7 @@ brew install ffmpeg                          # 한 번만
 python3.11 -m venv .venv && .venv/bin/pip install -e '.[whisper,vad,dev]'
 .venv/bin/uvicorn voicetotext.main:app --host 127.0.0.1 --port 8000
 # 브라우저 http://127.0.0.1:8000/ → 파일을 올려 전사
-# (질문·요약은 Ollama 가 필요: ollama serve + qwen2.5:1.5b-instruct)
+# (질문·요약은 Ollama 가 필요: ollama serve + qwen2.5:7b)
 ```
 
 웹 화면이 있으면(기본) 브라우저에서 전사·검색·질문까지 할 수 있습니다. API를 직접 쓸 때는
@@ -349,7 +349,7 @@ curl http://127.0.0.1:8000/recordings/<id>/summary             # 만든 정리�
      "start": 62.5, "speaker": "화자1", "speaker_name": "박 팀장"}
   ],
   "sentiment": "긍정적",
-  "model": "qwen2.5:1.5b-instruct", "backend": "ollama",
+  "model": "qwen2.5:7b", "backend": "ollama",
   "chunks": 1, "budget_seconds": 3600.0, "within_budget": true,
   "notes": []
 }
@@ -359,7 +359,7 @@ curl http://127.0.0.1:8000/recordings/<id>/summary             # 만든 정리�
 
 | `VT_SUMMARIZER` | 방식 | 준비 |
 |---|---|---|
-| `ollama`(기본) | Ollama 로컬 서버(`127.0.0.1:11434`) | `brew install ollama && ollama pull qwen2.5:1.5b-instruct` |
+| `ollama`(기본) | Ollama 로컬 서버(`127.0.0.1:11434`) | `brew install ollama && ollama pull qwen2.5:7b` |
 | `llamacpp` | llama.cpp 서버(`127.0.0.1:8080`, OpenAI 호환) | `llama-server -m <모델.gguf> --port 8080` |
 | `none` | 끔 — 요약 API가 `503` | — |
 
@@ -402,7 +402,7 @@ curl -X POST http://127.0.0.1:8000/ask \
      "text": "김 대리님이 다음 주 금요일까지 보고서를 제출해 주세요.", "highlights": []}
   ],
   "unsupported": [],
-  "model": "qwen2.5:1.5b-instruct", "backend": "ollama", "model_called": true,
+  "model": "qwen2.5:7b", "backend": "ollama", "model_called": true,
   "notes": []
 }
 ```
@@ -440,6 +440,35 @@ ws.send(JSON.stringify({ type: "ask", question: "아까 예산 얼마로 정했�
   전제). 실측 첫 토큰 1.48초(1.5B 모델), 근거 없는 질문은 0초에 `not_found`.
 - `id`(태스크)로 구분해 여러 질문을 동시에 던져도 섞이지 않는다.
 - 상세 검증: `docs/verification-issue-23.md`.
+
+### 웹 검색 (날씨·사실 질문)
+
+로컬 모델은 실시간 값과 학습 이후 사실을 모른다. 검색을 켜면 자유 대화에서만
+**키 없이** 공개 API 두 곳을 묻는다(Issue #43) — **기본은 꺼짐**.
+
+| `VT_WEB_SEARCH` | 하는 일 |
+|---|---|
+| `0`(기본) | 아무 요청도 보내지 않는다 |
+| `1` | 날씨는 Open-Meteo(현재 기온·습도·바람·하늘 상태), 그 밖의 사실 질문은 한국어 위키백과 요약 |
+
+- **무엇이 나가는가**: 질문에서 뽑은 **지명·검색어**뿐이다. 오디오·전사문·대화 기록은 보내지 않는다.
+- **언제 부르는가**: 날씨 질문(`날씨`·`기온`·`비 와`·`더워` 등)과 사실 질문(`뭐야`·`누구야`·`언제`·
+  `얼마야` 등)만. "오늘 기분 어때?" 같은 잡담에는 부르지 않는다(실측: 기분 질문에 위키가
+  '복면가왕'을 물어 왔다).
+- **지명**은 질문에서 뽑고 없으면 `VT_WEB_SEARCH_PLACE`(기본 `서울`). 시간은
+  `VT_WEB_SEARCH_TIMEOUT`(기본 3초) — 넘으면 검색 없이 답한다. 검색이 실패해도 답변은 그대로 나간다.
+- 답변 아래에 출처를 적는다(`출처: Open-Meteo` 또는 `출처: 한국어 위키백과`), 화면 위에
+  `웹검색 켜짐`을 밝힌다.
+- 근거 모드(회의 전사)는 **검색하지 않는다** — 근거 밖 사실을 섞으면 회의 답변이 흐려진다.
+
+```bash
+VT_WEB_SEARCH=1 VT_WEB_SEARCH_PLACE=부산 \
+  .venv/bin/uvicorn voicetotext.main:app --host 127.0.0.1 --port 8000
+```
+
+실측: `오늘 날씨 어때?` → `서울은 지금 7.4도이고 구름이 조금 있습니다. 습도는 46%입니다`
+(검색 꺼짐일 때는 `오늘 날씨는 맑고 따뜻해요`처럼 **지어낸** 날씨를 답했다). 상세 검증:
+`docs/verification-issue-43.md`.
 
 ## 노트 연동·공유 (Obsidian·Notion)
 
@@ -578,13 +607,16 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 | `VT_HF_TOKEN` | (없음) | pyannote 경로에만 필요. 비우면 자동으로 embedding |
 | `VT_MAX_SPEAKERS` | `8` | 자동 추정 상한 |
 | `VT_SUMMARIZER` | `ollama` | `ollama`·`llamacpp`·`none` |
-| `VT_SUMMARIZE_MODEL` | `qwen2.5:1.5b-instruct` | 로컬 모델 이름 |
+| `VT_SUMMARIZE_MODEL` | `qwen2.5:7b` | 로컬 모델 이름 |
 | `VT_SUMMARIZE_URL` | `http://127.0.0.1:11434` | Ollama 주소(로컬만) |
 | `VT_SUMMARIZE_LLAMACPP_URL` | `http://127.0.0.1:8080` | llama.cpp 주소(로컬만) |
 | `VT_SUMMARIZE_CHUNK_CHARS` | `2500` | 나눠 요약하는 글자 수 |
 | `VT_SUMMARIZE_TIMEOUT` | `300` | 모델 응답 제한(초) |
 | `VT_ASK_MODEL` | (요약 모델) | 질문 답변에 쓸 로컬 모델 이름(비우면 `VT_SUMMARIZE_MODEL`) |
 | `VT_ASK_EVIDENCE_LIMIT` | `5` | 질문 한 번에 모델에 주는 근거 문장 수(최대 12) |
+| `VT_WEB_SEARCH` | `0` | 자유 대화의 날씨·사실 질문에 웹검색을 쓸지(`1`=켬, 기본 꺼짐) |
+| `VT_WEB_SEARCH_PLACE` | `서울` | 지명을 말하지 않은 날씨 질문의 기본 위치 |
+| `VT_WEB_SEARCH_TIMEOUT` | `3` | 웹검색 제한(초) — 넘으면 검색 없이 답한다 |
 | `VT_NOTE_DIR` | `VT_DATA_DIR/notes` | Obsidian vault·Notion 가져오기 폴더 |
 | `VT_WEBHOOK_URL` | (없음) | 웹훅을 받을 주소(비우면 웹훅 연동 꺼짐) |
 | `VT_WEBHOOK_TIMEOUT` | `5` | 웹훅 응답 제한(초) |
