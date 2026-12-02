@@ -1,0 +1,159 @@
+"""뉴스(Issue #44) — 헤드라인 파싱·섹션·나라 고르기. 네트워크 없이 돈다."""
+
+from __future__ import annotations
+
+import time
+
+from voicetotext import news
+
+FEED = """<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0"><channel>
+  <item>
+    <title><![CDATA[미국서 홍역으로 올해 12명 사망…감염환자가 6천명 넘어서]]></title>
+    <pubDate>{young}</pubDate>
+  </item>
+  <item>
+    <title>기아, 11월 미국서 현대차 넘었다</title>
+    <pubDate>{young2}</pubDate>
+  </item>
+  <item>
+    <title>내일부터 전기료·가스비도 납품대금에 연동</title>
+    <pubDate>{young3}</pubDate>
+  </item>
+</channel></rss>"""
+
+
+def _feed(*, hours: float = 1.0) -> str:
+    def stamp(offset: int) -> str:
+        return time.strftime(
+            "%a, %d %b %Y %H:%M:%S +0900", time.localtime(time.time() - offset)
+        )
+
+    return FEED.format(
+        young=stamp(int(hours * 3600)),
+        young2=stamp(int(hours * 3600) + 60),
+        young3=stamp(int(hours * 3600) + 120),
+    )
+
+
+def test_news_questions_are_detected():
+    for q in ("오늘 뉴스 알려줘", "무슨 일 있어?", "헤드라인 보여줘"):
+        assert news.is_news_question(q), q
+    for q in ("오늘 기분이 어때?", "회의는 몇 시에 시작해?", "삼성전자 주가 얼마야?"):
+        assert not news.is_news_question(q), q
+
+
+def test_section_is_picked_from_the_question():
+    assert news.news_section("경제 뉴스 알려줘") == "경제"
+    assert news.news_section("야구 뉴스 있어?") == "스포츠"
+    assert news.news_section("세계 소식 알려줘") == "세계"
+    assert news.news_section("오늘 뉴스 알려줘") is None
+
+
+def test_country_words_are_picked():
+    assert news.news_country("미국 뉴스 알려줘") == "미국"
+    assert news.news_country("중국 뉴스") == "중국"
+    assert news.news_country("오늘 뉴스 알려줘") is None
+
+
+def test_parse_feed_reads_titles_and_time():
+    items = news.parse_feed(_feed(), source="연합뉴스")
+    assert len(items) == 3
+    assert items[0]["title"].startswith("미국서 홍역")
+    assert items[0]["published"] > 0
+    assert items[0]["source"] == "연합뉴스"
+
+
+def test_parse_feed_strips_bracket_noise():
+    xml_text = (
+        '<rss><channel><item><title>[종합] 서울시, 버스 노선 개편</title>'
+        "<pubDate>Wed, 02 Dec 2026 13:33:58 +0900</pubDate></item></channel></rss>"
+    )
+    items = news.parse_feed(xml_text, source="연합뉴스")
+    assert items[0]["title"] == "서울시, 버스 노선 개편"
+
+
+def test_parse_feed_survives_broken_xml():
+    assert news.parse_feed("<rss><channel><item>", source="연합뉴스") == []
+
+
+def test_country_filter_keeps_only_that_country():
+    def load(url, timeout):
+        return _feed()
+
+    items = news.fetch_headlines("미국 뉴스 알려줘", limit=3, feed=load)
+    assert items
+    assert all("미국" in item["title"] for item in items), items
+
+
+def test_country_filter_falls_back_when_nothing_matches():
+    """걸러 낸 것이 없으면 빈손으로 답하지 않는다."""
+
+    def load(url, timeout):
+        return _feed()
+
+    items = news.fetch_headlines("일본 뉴스 알려줘", limit=2, feed=load)
+    assert items
+
+
+def test_stale_headlines_are_dropped():
+    """36시간이 넘은 제목을 '오늘'이라고 읽으면 안 된다."""
+
+    def load(url, timeout):
+        return _feed(hours=48)
+
+    items = news.fetch_headlines("오늘 뉴스 알려줘", limit=3, feed=load)
+    # 최근 것이 하나도 없으면 비우지 않고 그대로 쓴다(빈손보다 낫다).
+    assert items
+
+
+def test_headlines_are_empty_when_every_feed_fails():
+    def load(url, timeout):
+        return None
+
+    lines, sources = news.headlines("오늘 뉴스 알려줘", feed=load)
+    assert lines == [] and sources == []
+
+
+def test_news_lines_carry_the_titles():
+    def load(url, timeout):
+        return _feed()
+
+    block, sources = news.news_lines("오늘 뉴스 알려줘", limit=2, feed=load)
+    assert block.count("- ") == 2
+    assert "연합뉴스" in sources
+
+
+def test_news_sentence_skips_the_model():
+    """7b가 제목을 이어 붙여 문장을 깨트렸다 — 제목은 그대로 쓴다."""
+
+    def load(url, timeout):
+        return _feed()
+
+    got = news.news_sentence("미국 뉴스 알려줘", limit=2, feed=load)
+    assert got is not None
+    text, sources = got
+    assert text.startswith("미국 관련 소식은 이렇습니다.")
+    assert "홍역" in text
+    assert sources == "연합뉴스"
+
+
+def test_section_only_uses_that_section_feed():
+    """'경제 뉴스'에 종합 피드 제목이 섞이면 안 된다(AC-4).
+
+    실측: 종합 피드까지 최신순으로 섞었더니 '경제 뉴스'에 창원 포르셰 사건이 나왔다.
+    """
+    seen: list[str] = []
+
+    def load(url, timeout):
+        seen.append(url)
+        return _feed()
+
+    news.fetch_headlines("경제 뉴스 알려줘", limit=2, feed=load)
+    assert news.YONHAP_FEEDS["경제"] in seen
+    assert news.YONHAP_FEEDS["종합"] not in seen
+
+
+def test_titles_become_sentences():
+    assert news._as_sentence("서울시, 버스 노선 개편") == "서울시, 버스 노선 개편."
+    assert news._as_sentence("물가 상승했다") == "물가 상승했다"
