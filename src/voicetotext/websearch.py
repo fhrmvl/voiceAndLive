@@ -22,9 +22,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import urllib.parse
 import urllib.request
+
+log = logging.getLogger("voicetotext.websearch")
 
 __all__ = [
     "lookup",
@@ -219,7 +222,10 @@ def _get_json(url: str, params: dict, timeout: float) -> dict | None:
         with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
             raw = response.read(1_000_000)
         data = json.loads(raw.decode("utf-8", "replace"))
-    except Exception:  # noqa: BLE001 - 검색 실패가 답을 깨면 안 된다
+    except Exception as exc:  # noqa: BLE001 - 검색 실패가 답을 깨면 안 된다
+        # AC-5: 실패는 답을 깨지 않고 모델 단독 답으로 돌아가되, 서버 로그에는 남긴다.
+        # 주소는 남기지 않는다 — 검색어·지명이 로그 파일에 쌓이면 안 된다.
+        log.info("웹검색 요청 실패(%s): %s", type(exc).__name__, exc)
         return None
     return data if isinstance(data, dict) else None
 
@@ -372,9 +378,13 @@ def lookup(question: str, *, default_place: str = "서울", timeout: float = 3.0
         if line:
             lines.append(line)
             sources.append(SOURCE_WEATHER)
+        else:
+            log.info("날씨를 가져오지 못했다 — 모델 단독 답으로 간다")
     elif is_fact_question(question):
         summary = wiki_summary(question, timeout)
         if summary:
             lines.append(summary)
             sources.append(SOURCE_WIKI)
+        else:
+            log.info("위키백과 요약이 없다 — 모델 단독 답으로 간다")
     return format_block(lines), sources
