@@ -1201,7 +1201,9 @@ margin:.6rem 0}}</style>
         # 침묵 감지 자동 질문(Issue #31) 상태.
         auto_ask_s = settings.live_auto_ask_s
         last_audio_at: float | None = None  # 마지막 "소리" 프레임 수신 시각(monotonic)
-        last_final_text: str | None = None  # 마지막 확정 전사문
+        last_final_text: str | None = None  # 마지막 확정 전사문(세션 전체)
+        last_session_len: int = 0  # 직전 final의 세션 전사 길이 — 이번 발화가 몇 글자인지 알기 위해(#47)
+        last_utterance_text: str | None = None  # 마지막 확정 **발화** — 자동 질문은 이걸 쓴다(#47)
         vad_speaking = False  # 지금 발화 진행 중인지(VAD pending) — 소비 스레드가 쓰고 워치가 읽음
         answer_tasks: set[asyncio.Task] = set()
         # 문장 단위 합성 태스크들(Issue #32) — 재생을 중단하면 남은 것을 취소한다.
@@ -1274,6 +1276,7 @@ margin:.6rem 0}}</style>
 
             async def consume() -> None:
                 nonlocal dropped, last_final_text, last_audio_at, vad_speaking
+                nonlocal last_session_len, last_utterance_text
                 while True:
                     chunk = await audio_queue.get()
                     if chunk is None:
@@ -1293,7 +1296,16 @@ margin:.6rem 0}}</style>
                     if speaking or segments:
                         last_audio_at = time.monotonic()
                     for segment in segments:
-                        last_final_text = session.transcript()
+                        whole = session.transcript()
+                        # 이번 발화만(세션 전사에서 직전 final까지를 뺀 것)이
+                        # 자유대화 질문 문장이 된다(#47). segment.text가 비어
+                        # 있어서도 세션 전사가 채워진 길이(실측: 짧은 발화의
+                        # energy VAD는 segment.text를 채우지 않았다).
+                        new_text = whole[last_session_len:].strip()
+                        last_final_text = whole
+                        last_session_len = len(whole)
+                        if new_text:
+                            last_utterance_text = new_text
                         await send(
                             {
                                 "type": "final",
@@ -1487,7 +1499,8 @@ margin:.6rem 0}}</style>
                 # 자유 대화 모드(Issue #38)에서는 전사를 **질문으로 삼는다** —
                 # 말을 마치면 그 말이 대화 턴이 되어 바로 답한다. 회의 근거
                 # 모드에서도 같은 침묵 감지를 쓰지만, 그때 답은 전사 안에서만
-                # 고른다(질문이 아니라 근거를 찾는 일).
+                # 고른다(질문이 아니라 근거를 찾는 일) — 그쪽은 게이트를 거치지
+                # 않는다(#47: 옆 사람 말이 질문 문장에 섞이지 않도록).
                 if auto_ask_s <= 0 or last_audio_at is None or vad_speaking:
                     return  # 꺼짐 · 소리 없었음 · 지금 말하는 중
                 text = last_final_text
@@ -1498,10 +1511,23 @@ margin:.6rem 0}}</style>
                 if time.monotonic() - last_audio_at < auto_ask_s:
                     return
                 auto_ask_fired_for = text
-                await send({"type": "auto_ask", "question": text})
+                question = text
                 if live_mode == "chat":
-                    chat_history.append({"role": "user", "text": text})
-                start_answer(text, auto_ask=True)
+                    from .ask_gate import is_likely_question
+
+                    # 질문 형식이 없으면 자동 질문으로 만들지 않는다(#47) —
+                    # 옆 사람의 "아 맞다"가 질문에 섞이지 않도록. 질문 문장은
+                    # 세션 전체 전사가 아니라 **마지막 확정 발화**다(컨텍스트는
+                    # chat_history로 이미 간다). 회의 근거 모드는 그대로
+                    # 전체 전사를 쓴다(근거를 찾는 일이니까).
+                    if not is_likely_question(last_utterance_text or ""):
+                        auto_ask_fired_for = text  # 다시 보지 않는다
+                        return
+                    question = last_utterance_text or text
+                await send({"type": "auto_ask", "question": question})
+                if live_mode == "chat":
+                    chat_history.append({"role": "user", "text": question})
+                start_answer(question, auto_ask=True)
 
             async def auto_ask_watch() -> None:
                 while not auto_ask_stop.is_set():
@@ -1565,6 +1591,7 @@ margin:.6rem 0}}</style>
                             # 바꿔도 다음 발화부터 적용되지 않는다.
                             live_mode = normalize_mode(body.get("mode"))
                             auto_ask_fired_for = None  # 새 모드로 같은 말도 다시 답한다
+                            last_utterance_text = None  # 이전 모드의 발화는 새 모드에 안 남는다
                             await send({"type": "mode", "mode": live_mode})
                             continue
                         if body.get("type") == "ask":
