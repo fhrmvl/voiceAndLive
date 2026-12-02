@@ -70,24 +70,43 @@ _TITLE_NOISE = re.compile(
     r"^\[[^\]]{1,12}\]\s*|\((?:종합|속보|1보|2보)\)\s*|\[(?:종합|속보)\]\s*"
 )
 
-# 한국 신문 제목은 한자를 섞어 쓴다(與특위·美 대사·靑·賞). TTS가 그 글자를 중국어로
+# 알림·모음 글은 뉴스가 아니다 — 부고·인사·게시판 같은 안내 글과 "이 시각
+# 헤드라인" 모음은 읽어 주면 어색하다(실측 #46: '경제 뉴스' 답에
+# '최병확…씨 부친상'과 '[연합뉴스 이 시각 헤드라인] - 14:30'이 그대로 나갔다).
+_NOTICE = re.compile(
+    r"^\[(?:부고|부음|인사|게시판|일지|포토|사설|칼럼|기고|만평|표|동정|주요뉴스)\]"
+    r"|이 시각 헤드라인"
+)
+
+# 나라 한자 약어는 **한 글자 음으로 읽으면 뜻이 안 통한다** — '佛대선'을 '불대선'으로
+# 읽었다(실측 #46). 국가 이름으로 펴고, 뒤에 한글이 붙으면 띄어 쓴다('佛대선' →
+# '프랑스 대선'). 韓·南은 '한총리'(한덕수 총리)처럼 사람 이름에 쓰여 일부러 뺐다.
+_COUNTRY_HANJA = {
+    "美": "미국",
+    "中": "중국",
+    "日": "일본",
+    "北": "북한",
+    "英": "영국",
+    "佛": "프랑스",
+    "獨": "독일",
+    "露": "러시아",
+    "歐": "유럽",
+    "亞": "아시아",
+}
+_COUNTRY_BEFORE_HANGUL = re.compile("[美中日北英佛獨露歐亞](?=[가-힣])")
+_COUNTRY_ALONE = re.compile("[美中日北英佛獨露歐亞]")
+# '中企'(중견기업)처럼 나라 약어 **뒤에 한자가 또 붙은** 말은 나라 말이 아니다.
+# 펴면 '중국기'가 된다 — 이런 제목은 건넌다(실측 #46: 1200건 중 1건).
+_COUNTRY_BEFORE_HANJA = re.compile("[美中日北英佛獨露歐亞](?=[\u3400-\u4dbf\u4e00-\u9fff])")
+
+# 한국 신문 제목은 한자를 섞어 쓴다(與특위·靑·賞). TTS가 그 글자를 중국어로
 # 읽거나 건너뛰므로, 제목에 흔한 것만 한국어로 바꿔 둔다.
 _HANJA = {
     "與": "여",
     "野": "야",
-    "美": "미",
-    "中": "중",
-    "日": "일",
-    "北": "북",
     "南": "남",
     "靑": "청",
-    "英": "영",
     "韓": "한",
-    "佛": "불",
-    "獨": "독",
-    "露": "러",
-    "亞": "아",
-    "歐": "구",
     "政": "정",
     "經": "경",
     "社": "사",
@@ -163,8 +182,25 @@ def news_country(question: str) -> str | None:
     return None
 
 
+# '韓과 인연'처럼 조사가 바로 붙으면 국가(한국)다. '韓총리'(한덕수 총리)처럼
+# 직함이 붙은 사람 이름과 가른다(실측 #46: '한과 인연'으로 읽혔다).
+_KOREA_BEFORE_PARTICLE = re.compile("韓(?=[과와의도은는를이가에])")
+
+
+def _expand_countries(text: str) -> str:
+    """나라 한자 약어를 국가 이름으로 편다."""
+    text = _KOREA_BEFORE_PARTICLE.sub("한국", text)
+    text = _COUNTRY_BEFORE_HANGUL.sub(
+        lambda match: _COUNTRY_HANJA[match.group(0)] + " ", text
+    )
+    return _COUNTRY_ALONE.sub(lambda match: _COUNTRY_HANJA[match.group(0)], text)
+
+
 def _clean_title(title: str) -> str:
     text = _TITLE_NOISE.sub("", str(title or "")).strip()
+    if _COUNTRY_BEFORE_HANJA.search(text):
+        return ""
+    text = _expand_countries(text)
     text = "".join(_HANJA.get(char, char) for char in text)
     return re.sub(r"\s+", " ", text)
 
@@ -177,7 +213,11 @@ def parse_feed(xml_text: str, *, source: str) -> list[dict]:
         return []
     items: list[dict] = []
     for node in root.iter("item"):
-        title = _clean_title(node.findtext("title") or "")
+        raw = node.findtext("title") or ""
+        # 부고·게시판·헤드라인 모음은 뉴스로 읽지 않는다(#46).
+        if _NOTICE.search(raw):
+            continue
+        title = _clean_title(raw)
         # 한자가 남은 제목은 버린다 — TTS가 그 글자에서 중국어로 넘어간다(#39).
         if not title or _CJK.search(title):
             continue
@@ -272,9 +312,13 @@ def _recent(stamp: float, hours: float = 36.0) -> bool:
 
 
 def _as_sentence(title: str) -> str:
-    """제목을 듣기 좋은 문장으로 — 꼬리표를 걷고 마침표를 붙인다."""
+    """제목을 듣기 좋은 문장으로 — 꼬리표를 걷고 마침표를 붙인다.
+
+    제목 사이에 마침표가 없으면 두 제목이 붙어 한 문장처럼 읽힌다(실측 #46:
+    '…법정공방 번졌다 광주 민간공항, 무안 이전 대비…'). 그래서 **항상** 끝을 맺는다.
+    """
     text = title.strip().rstrip(".")
-    return text if text.endswith(("다", "요", "음", "함")) else text + "."
+    return text if text.endswith(("?", "!", "…")) else text + "."
 
 
 def headlines(question: str, *, timeout: float = 3.0, limit: int = 3, feed=None):
