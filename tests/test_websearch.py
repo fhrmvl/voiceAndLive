@@ -37,6 +37,22 @@ def test_lookup_is_offline_when_both_sources_fail(monkeypatch):
     assert block == "" and sources == []
 
 
+def test_search_failure_is_logged_without_the_query(monkeypatch, caplog):
+    """AC-5: 실패는 조용히 넘어가되 로그로 남는다. 검색어·지명은 로그에 남기지 않는다."""
+    import logging
+
+    def boom(*a, **k):
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(websearch.urllib.request, "urlopen", boom)
+    with caplog.at_level(logging.INFO, logger="voicetotext.websearch"):
+        block, sources = websearch.lookup("제주도 날씨 어때?")
+    assert block == "" and sources == []
+    logged = caplog.text
+    assert "TimeoutError" in logged
+    assert "제주" not in logged  # 검색어는 로그에 남기지 않는다
+
+
 def test_lookup_formats_weather_as_numbers(monkeypatch):
     def fake(url, params, timeout):
         if "geocoding" in url:
