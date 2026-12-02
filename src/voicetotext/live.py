@@ -20,10 +20,12 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from functools import partial
 
 from .ask import SentenceGate, evidence_block, rank_segments, strip_citations
 from .config import Settings
 from .summarize import SummaryError, build_summarizer
+from .tts import split_sentences
 
 # 스트리밍이므로 JSON 형식을 요구하지 않는다 — 답을 바로 쓰게 하면 토큰이
 # 나왔을 때 그 자리에서 보여 줄 수 있다.
@@ -107,6 +109,8 @@ class LiveAnswer:
     model_called: bool = False
     model: str = ""
     backend: str = ""
+    # 웹 검색으로 붙인 사실의 출처(Issue #43) — 비었으면 검색을 안 썼다.
+    sources: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict:
         return {
@@ -118,6 +122,7 @@ class LiveAnswer:
             "model_called": self.model_called,
             "model": self.model,
             "backend": self.backend,
+            "sources": list(self.sources),
         }
 
 
@@ -139,9 +144,60 @@ class LiveAnswerer:
 
     확정 세그먼트로 근거를 고르고, 모델을 **스트리밍**으로 받는다."""
 
-    def __init__(self, backend, *, evidence_limit: int = 5) -> None:
+    def __init__(
+        self,
+        backend,
+        *,
+        evidence_limit: int = 5,
+        web_search: bool = False,
+        web_place: str = "서울",
+        web_timeout: float = 3.0,
+        web_lookup=None,
+        web_direct=None,
+    ) -> None:
         self.backend = backend
         self.evidence_limit = max(1, int(evidence_limit))
+        # 웹 검색(Issue #43) — **기본은 꺼짐**. 켜져 있을 때만 밖으로 나간다.
+        self.web_search = bool(web_search)
+        self.web_place = str(web_place or "서울")
+        self.web_timeout = float(web_timeout)
+        # 시험에서 진짜 네트워크를 쓰지 않게 갈아 끼울 수 있다.
+        self._web_lookup = web_lookup
+        self._web_direct = web_direct
+
+    def _search(self, question: str) -> tuple[str, list[str]]:
+        """외부 정보 블록·출처. 꺼져 있으면 빈 값. 실패해도 답을 깨지 않는다."""
+        if not self.web_search:
+            return "", []
+        lookup = self._web_lookup
+        if lookup is None:
+            from .websearch import lookup as default_lookup
+
+            lookup = partial(
+                default_lookup,
+                default_place=self.web_place,
+                timeout=self.web_timeout,
+            )
+        try:
+            return lookup(question)
+        except Exception:  # noqa: BLE001 - 검색 실패로 라이브 답을 잃지 않는다
+            return "", []
+
+    def _direct(self, question: str) -> tuple[str, list[str]] | None:
+        """모델 없이 데이터로 바로 답하는 질문(환율·주가·뉴스, Issue #44).
+
+        검색이 꺼져 있으면 ``None`` — 밖으로 나가지 않는다.
+        """
+        if not self.web_search:
+            return None
+        if self._web_direct is not None:  # 시험이 갈아 끼우는 자리
+            return self._web_direct(question)
+        from .websearch import direct_answer
+
+        try:
+            return direct_answer(question, timeout=self.web_timeout)
+        except Exception:  # noqa: BLE001
+            return None
 
     def pick_evidence(self, question: str, segments: list[dict]) -> list[dict]:
         """세션의 확정 세그먼트에서 질문과 겹치는 것을 골라 근거로 만든다.
@@ -192,12 +248,36 @@ class LiveAnswerer:
         if not question:
             raise AskRejected("질문이 비어 있습니다")
         yield "evidence", []
+        # 환율·주가·뉴스는 **데이터에서 바로** 답한다(Issue #44). 7b에 맡겼더니
+        # 숫자를 다듬고 헤드라인을 이어 붙여 문장을 깨뜨렸다.
+        direct = self._direct(question)
+        if direct is not None:
+            answer, sources = direct
+            for sentence in split_sentences(answer):
+                yield "delta", sentence + " "
+            yield "done", LiveAnswer(
+                question=question,
+                answer=answer,
+                status="answered",
+                evidence=[],
+                model_called=False,
+                sources=list(sources),
+            )
+            return
         past = []
         for turn in (history or [])[-8:]:  # 최근 몇 마디만 준다 — 작은 모델의 한계
             who = "사용자" if turn.get("role") == "user" else "나"
             text = str(turn.get("text", "") or "").strip()
             if text:
                 past.append(f"{who}: {text}")
+        block, sources = self._search(question)
+        if block:
+            # 외부 정보를 **시스템 쪽**에 붙인다 — 사용자 말처럼 보이면 모델이
+            # 그것을 되풀이한다. 숫자는 이미 문장으로 와 있으므로(websearch)
+            # 모델은 옮겨 적기만 한다(#43 AC-3).
+            system = f"{CHAT_SYSTEM}\n\n{block}"
+        else:
+            system = CHAT_SYSTEM
         prompt = CHAT_PROMPT.format(
             history="\n".join(past) if past else "(아직 없음)", question=question
         )
@@ -208,7 +288,7 @@ class LiveAnswerer:
             gate = SentenceGate("", check_numbers=False)
             try:
                 for token in self._tokens(
-                    CHAT_SYSTEM, prompt, temperature=0 if attempt == 0 else 1.0
+                    system, prompt, temperature=0 if attempt == 0 else 1.0
                 ):
                     for sentence in gate.feed(token):
                         yield "delta", sentence + " "
@@ -229,6 +309,7 @@ class LiveAnswerer:
                     model_called=True,
                     model=getattr(self.backend, "model", "") or "",
                     backend=getattr(self.backend, "name", "") or "",
+                    sources=list(sources),
                 )
                 return
             if not dropped:

@@ -32,7 +32,7 @@ brew install ffmpeg                          # 한 번만
 python3.11 -m venv .venv && .venv/bin/pip install -e '.[whisper,vad,dev]'
 .venv/bin/uvicorn voicetotext.main:app --host 127.0.0.1 --port 8000
 # 브라우저 http://127.0.0.1:8000/ → 파일을 올려 전사
-# (질문·요약은 Ollama 가 필요: ollama serve + qwen2.5:1.5b-instruct)
+# (질문·요약은 Ollama 가 필요: ollama serve + qwen2.5:7b)
 ```
 
 웹 화면이 있으면(기본) 브라우저에서 전사·검색·질문까지 할 수 있습니다. API를 직접 쓸 때는
@@ -349,7 +349,7 @@ curl http://127.0.0.1:8000/recordings/<id>/summary             # 만든 정리�
      "start": 62.5, "speaker": "화자1", "speaker_name": "박 팀장"}
   ],
   "sentiment": "긍정적",
-  "model": "qwen2.5:1.5b-instruct", "backend": "ollama",
+  "model": "qwen2.5:7b", "backend": "ollama",
   "chunks": 1, "budget_seconds": 3600.0, "within_budget": true,
   "notes": []
 }
@@ -359,7 +359,7 @@ curl http://127.0.0.1:8000/recordings/<id>/summary             # 만든 정리�
 
 | `VT_SUMMARIZER` | 방식 | 준비 |
 |---|---|---|
-| `ollama`(기본) | Ollama 로컬 서버(`127.0.0.1:11434`) | `brew install ollama && ollama pull qwen2.5:1.5b-instruct` |
+| `ollama`(기본) | Ollama 로컬 서버(`127.0.0.1:11434`) | `brew install ollama && ollama pull qwen2.5:7b` |
 | `llamacpp` | llama.cpp 서버(`127.0.0.1:8080`, OpenAI 호환) | `llama-server -m <모델.gguf> --port 8080` |
 | `none` | 끔 — 요약 API가 `503` | — |
 
@@ -402,7 +402,7 @@ curl -X POST http://127.0.0.1:8000/ask \
      "text": "김 대리님이 다음 주 금요일까지 보고서를 제출해 주세요.", "highlights": []}
   ],
   "unsupported": [],
-  "model": "qwen2.5:1.5b-instruct", "backend": "ollama", "model_called": true,
+  "model": "qwen2.5:7b", "backend": "ollama", "model_called": true,
   "notes": []
 }
 ```
@@ -440,6 +440,59 @@ ws.send(JSON.stringify({ type: "ask", question: "아까 예산 얼마로 정했�
   전제). 실측 첫 토큰 1.48초(1.5B 모델), 근거 없는 질문은 0초에 `not_found`.
 - `id`(태스크)로 구분해 여러 질문을 동시에 던져도 섞이지 않는다.
 - 상세 검증: `docs/verification-issue-23.md`.
+
+### 웹 검색 (날씨·환율·주가·뉴스·사실 질문)
+
+로컬 모델은 실시간 값과 학습 이후 사실을 모른다. 검색을 켜면 자유 대화에서만
+**키 없이** 열려 있는 공개 API를 묻는다(Issue #43·#44) — **기본은 꺼짐**.
+
+| 물음 | 어디서 | 무엇을 |
+|---|---|---|
+| 날씨 | Open-Meteo | 현재 기온·습도·바람·하늘 상태 |
+| 환율 | ExchangeRate-API (실패 시 ECB Frankfurter) | 달러·엔(100엔)·유로·위안·파운드의 원화 값 |
+| 주가·지수 | 네이버 금융 폴링 | 국내 30개·미국 7개 종목, 코스피·코스닥·나스닥·다우·S&P500 |
+| 뉴스 | 연합뉴스 섹션 RSS + BBC 코리아 | 종합·정치·경제·산업·사회·세계·문화·스포츠·건강·지역, 나라별(미국·일본·중국…) |
+| 그 밖의 사실 | 한국어 위키백과 | 문서 요약 |
+
+- **무엇이 나가는가**: 질문에서 뽑은 **지명·종목 코드·섹션 이름**뿐이다. 오디오·전사문·대화 기록은 보내지 않는다.
+- **시세·뉴스는 모델을 거치지 않는다.** 값이 이미 숫자·제목으로 정해져 있어서 7b에 맡기면
+  숫자를 다듬고 제목을 이어 붙여 문장을 깼다(실측: `...검거오세훈 시장, 적십자사...`).
+- **목록에 없는 종목은 지어내지 않는다.** 국내 30개·미국 7개만 알고 나머지는 "모른다"고 답한다.
+- **알림 글은 뉴스로 읽지 않는다.** 연합뉴스 피드에는 `[부고]`·`[인사]`·`[게시판]`·
+  `[연합뉴스 이 시각 헤드라인]` 같은 안내·모음 글이 섞여 있다. 읽어 주면 뉴스가 아니라
+  부고 소식이 나간다(실측: `경제 뉴스` → `최병확…씨 부친상`). 이런 제목은 후보에서 뺀다.
+- **나라 한자 약어는 국가 이름으로 편다.** `佛대선`을 그대로 두면 TTS가 `불대선`으로
+  읽는다. 美→미국, 中→중국, 佛→프랑스처럼 펴고, `中企`처럼 나라 말이 아닌 약어가
+  붙은 제목은 건너뛴다. `韓`은 `한총리`(한덕수 총리)처럼 사람 이름에도 쓰여 조사가
+  붙을 때만(`韓과` → `한국과`) 편다.
+- **영어 뉴스 피드는 넣지 않았다.** BBC World·NPR·NYT는 접속되지만 7b가 영어 제목을 받으면
+  중국어로 답했다(실측: `오늘的世界新闻来了…`). 연합뉴스 세계 피드가 미국·일본·중국 소식을
+  한국어로 올려 주므로 "미국 뉴스"도 그 안에서 골라 준다.
+- **언제 부르는가**: 날씨·환율·시세·뉴스·사실 질문만. "오늘 기분 어때?" 같은 잡담에는 부르지 않는다
+  (실측: 기분 질문에 위키가 '복면가왕'을 물어 왔다).
+- **지명**은 질문에서 뽑고 없으면 `VT_WEB_SEARCH_PLACE`(기본 `서울`). 시간은
+  `VT_WEB_SEARCH_TIMEOUT`(기본 3초) — 넘으면 검색 없이 답한다. 검색이 실패해도 답변은 그대로 나간다.
+- 답변 아래에 출처를 적는다(`연합뉴스`, `네이버 금융`, `Open-Meteo` 등), 화면 위에
+  `웹검색 켜짐`을 밝힌다.
+- 근거 모드(회의 전사)는 **검색하지 않는다** — 근거 밖 사실을 섞으면 회의 답변이 흐려진다.
+
+```bash
+VT_WEB_SEARCH=1 VT_WEB_SEARCH_PLACE=부산 \
+  .venv/bin/uvicorn voicetotext.main:app --host 127.0.0.1 --port 8000
+```
+
+실측(7b, 같은 질문):
+
+| 질문 | 검색 꺼짐 | 검색 켬 |
+|---|---|---|
+| 오늘 날씨 어때? | "날씨는 참 좋네요. 맑고 따뜻해요" (지어냄) | "서울 7.4도, 구름 조금, 습도 46%" |
+| 세종대왕은 누구야? | "조선의 20대 왕" (틀림) | "조선의 제4대 국왕" |
+| 달러 환율 얼마야? | "정확한 환율은 은행 앱을…" (값 없음) | "지금 1달러는 1,327.18원입니다. 12월 2일 00:02 UTC 기준입니다." |
+| 삼성전자 주가 | 모름 | "삼성전자는 지금 194,500원이고, 전날보다 0.67% 올랐습니다. 장중입니다." |
+| 오늘 뉴스 알려줘 | 모름 | "지금 주요 소식은 이렇습니다. …" (헤드라인 3건) |
+
+상세 검증: `docs/verification-issue-43.md`, `docs/verification-issue-44.md`,
+`docs/verification-issue-45.md`, `docs/verification-issue-46.md`.
 
 ## 노트 연동·공유 (Obsidian·Notion)
 
@@ -578,13 +631,16 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 | `VT_HF_TOKEN` | (없음) | pyannote 경로에만 필요. 비우면 자동으로 embedding |
 | `VT_MAX_SPEAKERS` | `8` | 자동 추정 상한 |
 | `VT_SUMMARIZER` | `ollama` | `ollama`·`llamacpp`·`none` |
-| `VT_SUMMARIZE_MODEL` | `qwen2.5:1.5b-instruct` | 로컬 모델 이름 |
+| `VT_SUMMARIZE_MODEL` | `qwen2.5:7b` | 로컬 모델 이름 |
 | `VT_SUMMARIZE_URL` | `http://127.0.0.1:11434` | Ollama 주소(로컬만) |
 | `VT_SUMMARIZE_LLAMACPP_URL` | `http://127.0.0.1:8080` | llama.cpp 주소(로컬만) |
 | `VT_SUMMARIZE_CHUNK_CHARS` | `2500` | 나눠 요약하는 글자 수 |
 | `VT_SUMMARIZE_TIMEOUT` | `300` | 모델 응답 제한(초) |
 | `VT_ASK_MODEL` | (요약 모델) | 질문 답변에 쓸 로컬 모델 이름(비우면 `VT_SUMMARIZE_MODEL`) |
 | `VT_ASK_EVIDENCE_LIMIT` | `5` | 질문 한 번에 모델에 주는 근거 문장 수(최대 12) |
+| `VT_WEB_SEARCH` | `0` | 자유 대화의 날씨·사실 질문에 웹검색을 쓸지(`1`=켬, 기본 꺼짐) |
+| `VT_WEB_SEARCH_PLACE` | `서울` | 지명을 말하지 않은 날씨 질문의 기본 위치 |
+| `VT_WEB_SEARCH_TIMEOUT` | `3` | 웹검색 제한(초) — 넘으면 검색 없이 답한다 |
 | `VT_NOTE_DIR` | `VT_DATA_DIR/notes` | Obsidian vault·Notion 가져오기 폴더 |
 | `VT_WEBHOOK_URL` | (없음) | 웹훅을 받을 주소(비우면 웹훅 연동 꺼짐) |
 | `VT_WEBHOOK_TIMEOUT` | `5` | 웹훅 응답 제한(초) |
