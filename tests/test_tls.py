@@ -89,6 +89,63 @@ def test_host_and_port_are_configurable():
     assert _settings().host == "127.0.0.1" and _settings().port == 8000
 
 
+# ------------------------------------------- 인증서 배포(Issue #42)
+# iOS·Android는 신뢰되지 않은 자체 서명 인증서에서 마이크를 막는다. 인증서를
+# 폰으로 옮기는 가장 쉬운 길이 이미 열어 둔 HTTPS 서버로 내려받는 것이다.
+def test_cert_route_serves_certificate(tmp_path):
+    """``/cert``가 인증서를 인증서 MIME으로 내려준다 — 폰이 설치 화면을 띄운다."""
+    from fastapi.testclient import TestClient
+
+    from voicetotext.api import create_app
+
+    cert, key = _make_self_signed(tmp_path)
+    app = create_app(_settings(tls_cert=str(cert), tls_key=str(key)))
+    with TestClient(app) as client:
+        res = client.get("/cert")
+    assert res.status_code == 200
+    assert res.headers["content-type"].startswith("application/x-x509-ca-cert")
+    assert "BEGIN CERTIFICATE" in res.text
+    assert "voicetotext-cert.pem" in res.headers.get("content-disposition", "")
+
+
+def test_cert_route_does_not_leak_private_key(tmp_path):
+    """개인 키는 절대 내려주지 않는다 — 인증서만."""
+    from fastapi.testclient import TestClient
+
+    from voicetotext.api import create_app
+
+    cert, key = _make_self_signed(tmp_path)
+    app = create_app(_settings(tls_cert=str(cert), tls_key=str(key)))
+    with TestClient(app) as client:
+        body = client.get("/cert").text
+    assert "PRIVATE KEY" not in body
+
+
+def test_cert_route_404_without_https():
+    """HTTP로 뜬 서버에는 내려줄 인증서가 없다 — 404로 분명히 말한다."""
+    from fastapi.testclient import TestClient
+
+    from voicetotext.api import create_app
+
+    with TestClient(create_app(_settings())) as client:
+        res = client.get("/cert")
+    assert res.status_code == 404
+    assert "HTTPS" in res.text
+
+
+def test_cert_help_explains_iphone_steps(tmp_path):
+    """안내 화면이 iPhone의 '인증서 신뢰 설정' 단계까지 짚어 준다."""
+    from fastapi.testclient import TestClient
+
+    from voicetotext.api import create_app
+
+    with TestClient(create_app(_settings())) as client:
+        res = client.get("/cert-help")
+    assert res.status_code == 200
+    for needle in ("/cert", "VPN 및 기기 관리", "인증서 신뢰 설정", "CA 인증서"):
+        assert needle in res.text
+
+
 def _make_self_signed(dirpath: Path):
     """openssl로 자체 서명 인증서·키를 만든다(외부 서비스 불필요)."""
     dirpath = Path(dirpath)
