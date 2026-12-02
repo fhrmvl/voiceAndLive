@@ -70,7 +70,7 @@ _TITLE_NOISE = re.compile(
     r"^\[[^\]]{1,12}\]\s*|\((?:종합|속보|1보|2보)\)\s*|\[(?:종합|속보)\]\s*"
 )
 
-# 한국 신문 제목은 한자를 섞어 쓴다(與특위·美 대사·靑). TTS가 그 글자를 중국어로
+# 한국 신문 제목은 한자를 섞어 쓴다(與특위·美 대사·靑·賞). TTS가 그 글자를 중국어로
 # 읽거나 건너뛰므로, 제목에 흔한 것만 한국어로 바꿔 둔다.
 _HANJA = {
     "與": "여",
@@ -96,7 +96,36 @@ _HANJA = {
     "會": "회",
     "國": "국",
     "軍": "군",
+    "李": "이",
+    "李": "이",
+    "企": "기",
+    "張": "장",
+    "曺": "조",
+    "賞": "상",
+    "車": "차",
+    "文": "문",
+    "尹": "윤",
+    "朴": "박",
+    "金": "김",
+    "崔": "최",
+    "鄭": "정",
+    "黃": "황",
+    "檢": "검",
+    "警": "경",
+    "對": "대",
+    "産": "산",
+    "業": "업",
+    "選": "선",
+    "總": "총",
+    "統": "통",
+    "發": "발",
+    "表": "표",
+    "開": "개",
 }
+
+# 이 글자가 남아 있으면 한국어 TTS가 잘못 읽는다 — 그 제목은 답에서 건넌다.
+# (한자 제목은 120건 중 몇 건뿐이라 건너도 손해가 없다.)
+_CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u2e80-\u2fdf]")
 
 
 def is_news_question(question: str) -> bool:
@@ -149,7 +178,8 @@ def parse_feed(xml_text: str, *, source: str) -> list[dict]:
     items: list[dict] = []
     for node in root.iter("item"):
         title = _clean_title(node.findtext("title") or "")
-        if not title:
+        # 한자가 남은 제목은 버린다 — TTS가 그 글자에서 중국어로 넘어간다(#39).
+        if not title or _CJK.search(title):
             continue
         link = (node.findtext("link") or "").strip()
         raw_date = (node.findtext("pubDate") or "").strip()
@@ -192,13 +222,19 @@ def fetch_headlines(
     country = news_country(question)
     # 섹션을 물었으면 그 섹션 피드만 본다. 종합 피드를 함께 보면 **최신순으로
     # 섞이면서** 종합 쪽 제목이 이긴다(실측: '경제 뉴스' → 창원 포르쉐 사건).
+    # 나라를 물었으면 세계 피드도 본다 — 종합 피드 상위 몇 건에는 그 나라
+    # 기사가 한 건뿐이었다(실측: '미국 뉴스' → 1건).
     feeds: list[tuple[str, str]] = []
     if section and section in YONHAP_FEEDS:
         feeds.append((SOURCE_YONHAP, YONHAP_FEEDS[section]))
-        feeds.append((SOURCE_BBC, BBC_FEED))
+    elif country:
+        feeds.append((SOURCE_YONHAP, YONHAP_FEEDS["세계"]))
+        feeds.append((SOURCE_YONHAP, YONHAP_FEEDS["종합"]))
     else:
         feeds.append((SOURCE_YONHAP, YONHAP_FEEDS["종합"]))
-        feeds.append((SOURCE_BBC, BBC_FEED))
+    feeds.append((SOURCE_BBC, BBC_FEED))
+    # 나라를 물었으면 거를 후보가 넉넉히 필요하다.
+    want = limit * 4 if not country else max(limit * 8, 40)
     items: list[dict] = []
     seen: set[str] = set()
     for source, url in feeds:
@@ -214,7 +250,7 @@ def fetch_headlines(
             items.append(item)
         # 이 피드에서 충분히 얻었으면 다음 피드까지 가지 않는다 — 섞이면
         # 섹션·출처가 뒤섞인다.
-        if len(items) - before >= limit * 4:
+        if len(items) - before >= want:
             break
     fresh = [item for item in items if _recent(item["published"])]
     pool = fresh or items

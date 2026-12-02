@@ -157,3 +157,49 @@ def test_section_only_uses_that_section_feed():
 def test_titles_become_sentences():
     assert news._as_sentence("서울시, 버스 노선 개편") == "서울시, 버스 노선 개편."
     assert news._as_sentence("물가 상승했다") == "물가 상승했다"
+
+
+# ------------------------------------------------------------------ #45
+
+
+def test_common_hanja_is_transliterated():
+    """흔한 한자는 한국어로 바꿔 제목을 살린다(AC-2)."""
+    xml_text = (
+        "<rss><channel><item><title>與, 美 대사에 靑 입장 전해</title>"
+        "<pubDate>Wed, 02 Dec 2026 13:33:58 +0900</pubDate></item></channel></rss>"
+    )
+    items = news.parse_feed(xml_text, source="연합뉴스")
+    assert [item["title"] for item in items] == ["여, 미 대사에 청 입장 전해"]
+
+
+def test_hanja_only_titles_are_skipped():
+    """못 바꾼 한자가 남은 제목은 답에서 건너뛴다 — TTS가 중국어로 넘어간다(AC-1).
+
+    실측: '與특위'·'賞'이 섞인 제목이 그대로 답에 나가 음성에서 중국어 발음이 났다.
+    """
+    xml_text = (
+        "<rss><channel>"
+        "<item><title>서울시, 버스 노선 개편</title>"
+        "<pubDate>Wed, 02 Dec 2026 13:33:58 +0900</pubDate></item>"
+        "<item><title>靑瓦臺, 새 政策 발표</title>"
+        "<pubDate>Wed, 02 Dec 2026 13:33:58 +0900</pubDate></item>"
+        "</channel></rss>"
+    )
+    items = news.parse_feed(xml_text, source="연합뉴스")
+    assert [item["title"] for item in items] == ["서울시, 버스 노선 개편"]
+
+
+def test_country_question_uses_world_feed():
+    """'미국 뉴스'는 세계 피드까지 본다(AC-3).
+
+    실측: 종합 피드 상위 몇 건만 보면 미국 기사가 1건뿐이었다.
+    """
+    seen: list[str] = []
+
+    def load(url, timeout):
+        seen.append(url)
+        return _feed()
+
+    news.fetch_headlines("미국 뉴스 알려줘", limit=3, feed=load)
+    assert news.YONHAP_FEEDS["세계"] in seen
+
