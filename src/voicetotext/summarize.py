@@ -510,11 +510,15 @@ class OllamaSummarizer:
             raise SummaryError("요약 모델이 빈 응답을 주었습니다")
         return message
 
-    def stream_generate(self, system: str, prompt: str):
+    def stream_generate(self, system: str, prompt: str, *, temperature: float = 0):
         """토큰이 나오는 대로 yield 한다(Issue #23 — 회의 중 실시간 질문).
 
         ``/api/chat``의 ``stream: true``은 JSON 라인(NDJSON)을 주므로,
         한 줄마다 파싱해 ``message.content``을 꺼낸다.
+
+        ``temperature``는 재시도용이다. 기본 0(같은 입력 → 같은 답)인데, 모델이
+        다른 문자권 글자만 뱉어 답이 비면 같은 요청을 다시 보내도 똑같이
+        실패한다. 그때만 1 이상을 줘 다른 표본을 뽑는다(Issue #40 실측).
         """
         import json as _json
 
@@ -525,7 +529,10 @@ class OllamaSummarizer:
                 {"role": "user", "content": prompt},
             ],
             "stream": True,
-            "options": {"temperature": 0, "num_predict": self.max_tokens},
+            "options": {
+                "temperature": float(temperature),
+                "num_predict": self.max_tokens,
+            },
         }
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         request = urllib.request.Request(
