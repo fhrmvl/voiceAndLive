@@ -156,20 +156,29 @@ def test_section_only_uses_that_section_feed():
 
 def test_titles_become_sentences():
     assert news._as_sentence("서울시, 버스 노선 개편") == "서울시, 버스 노선 개편."
-    assert news._as_sentence("물가 상승했다") == "물가 상승했다"
+    assert news._as_sentence("물가 상승했다") == "물가 상승했다."
+    # 끝맺음이 '다'가 아니어도 마침표를 붙인다 — 아니면 다음 제목과 붙어 읽힌다(#46).
+    assert news._as_sentence("이재명 대통령, 예산안 시정연설") == (
+        "이재명 대통령, 예산안 시정연설."
+    )
+    # 말줄임표로 끝나는 제목은 그대로 둔다.
+    assert news._as_sentence("속보…") == "속보…"
 
 
 # ------------------------------------------------------------------ #45
 
 
 def test_common_hanja_is_transliterated():
-    """흔한 한자는 한국어로 바꿔 제목을 살린다(AC-2)."""
+    """흔한 한자는 한국어로 바꿔 제목을 살린다(AC-2).
+
+    나라 약어는 국가 이름으로 편다(#46) — '美 대사'는 '미 대사'가 아니라 '미국 대사'다.
+    """
     xml_text = (
         "<rss><channel><item><title>與, 美 대사에 靑 입장 전해</title>"
         "<pubDate>Wed, 02 Dec 2026 13:33:58 +0900</pubDate></item></channel></rss>"
     )
     items = news.parse_feed(xml_text, source="연합뉴스")
-    assert [item["title"] for item in items] == ["여, 미 대사에 청 입장 전해"]
+    assert [item["title"] for item in items] == ["여, 미국 대사에 청 입장 전해"]
 
 
 def test_hanja_only_titles_are_skipped():
@@ -202,4 +211,60 @@ def test_country_question_uses_world_feed():
 
     news.fetch_headlines("미국 뉴스 알려줘", limit=3, feed=load)
     assert news.YONHAP_FEEDS["세계"] in seen
+
+
+# ------------------------------------------------------------------ #46
+
+
+def test_notice_titles_are_not_headlines():
+    """부고·게시판·헤드라인 모음은 뉴스 답 후보에서 빠진다(AC-1).
+
+    실측: '경제 뉴스' 답에 '최병확…씨 부친상'과
+    '[연합뉴스 이 시각 헤드라인] - 14:30'이 그대로 읽혔다.
+    """
+    xml_text = (
+        "<rss><channel>"
+        "<item><title>[부고] 최병확(NH투자증권 인프라투자1부장) 씨 부친상</title>"
+        "<pubDate>Wed, 02 Dec 2026 14:44:00 +0900</pubDate></item>"
+        "<item><title>[연합뉴스 이 시각 헤드라인] - 14:30</title>"
+        "<pubDate>Wed, 02 Dec 2026 14:30:00 +0900</pubDate></item>"
+        "<item><title>[게시판] 해수부, 어촌마을 전진대회 개최</title>"
+        "<pubDate>Wed, 02 Dec 2026 14:20:00 +0900</pubDate></item>"
+        "<item><title>[인사] 대원제약</title>"
+        "<pubDate>Wed, 02 Dec 2026 14:10:00 +0900</pubDate></item>"
+        "<item><title>올해 증시방어 구원투수는 기타법인</title>"
+        "<pubDate>Wed, 02 Dec 2026 14:00:00 +0900</pubDate></item>"
+        "</channel></rss>"
+    )
+    items = news.parse_feed(xml_text, source="연합뉴스")
+    assert [item["title"] for item in items] == ["올해 증시방어 구원투수는 기타법인"]
+
+
+def test_country_hanja_becomes_a_word():
+    """한자 나라 약어는 뜻이 통하는 말로 바뀜(AC-2).
+
+    실측: '佛대선'을 '불대선'으로 읽었다 — 프랑스 대선이다.
+    """
+    xml_text = (
+        "<rss><channel>"
+        "<item><title>마크롱, 佛대선 도전 시사</title>"
+        "<pubDate>Wed, 02 Dec 2026 13:33:58 +0900</pubDate></item>"
+        "<item><title>北핵위협 억제해야</title>"
+        "<pubDate>Wed, 02 Dec 2026 13:33:58 +0900</pubDate></item>"
+        "<item><title>버핏, 국내기업 투자로 韓과 인연</title>"
+        "<pubDate>Wed, 02 Dec 2026 13:33:58 +0900</pubDate></item>"
+        "</channel></rss>"
+    )
+    items = news.parse_feed(xml_text, source="연합뉴스")
+    titles = [item["title"] for item in items]
+    assert titles[0] == "마크롱, 프랑스 대선 도전 시사"
+    assert titles[1] == "북한 핵위협 억제해야"
+    # 韓이 나라를 가리키면 한국으로 편다 — '韓과 인연'은 '한과 인연'으로 읽혔다.
+    assert titles[2] == "버핏, 국내기업 투자로 한국과 인연"
+
+
+def test_person_name_hanja_is_not_expanded():
+    """'韓총리'는 한덕수 총리다 — 한국 총리로 펴면 안 된다."""
+    assert news._clean_title("韓총리, 교육감 간담회") == "한총리, 교육감 간담회"
+    assert news._clean_title("韓과 인연") == "한국과 인연"
 
