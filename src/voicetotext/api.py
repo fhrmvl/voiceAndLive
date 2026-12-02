@@ -16,6 +16,7 @@ from fastapi import (
     File,
     Form,
     HTTPException,
+    Request,
     UploadFile,
     WebSocket,
     WebSocketDisconnect,
@@ -325,6 +326,62 @@ def create_app(
     @app.get("/health")
     def health() -> dict:
         return {"status": "ok", "engine_configured": settings.engine}
+
+    @app.get("/cert")
+    def cert() -> Response:
+        """HTTPS 인증서를 내려준다 — 폰이 이 파일을 설치·신뢰해야 마이크가 열린다.
+
+        iOS는 신뢰되지 않은 자체 서명 인증서에서 ``getUserMedia``를 거부하고,
+        마이크 없이는 이 앱이 쓸 수 없다. 인증서를 폰으로 옮기는 가장 쉬운
+        길이 **이미 열어 둔 HTTPS 서버로 내려받는 것**이라 라우트를 둔다
+        (Issue #42). 인증서는 공개 정보이고 개인 키는 내려주지 않는다.
+        """
+        path = (getattr(settings, "tls_cert", "") or "").strip()
+        if not path or not Path(path).expanduser().is_file():
+            return JSONResponse(
+                {"detail": "이 서버는 HTTPS 인증서를 쓰지 않습니다"}, status_code=404
+            )
+        # iOS·Android가 설치 화면을 띄우려면 MIME이 인증서여야 한다.
+        return FileResponse(
+            Path(path).expanduser(),
+            media_type="application/x-x509-ca-cert",
+            filename="voicetotext-cert.pem",
+        )
+
+    @app.get("/cert-help", response_class=HTMLResponse)
+    def cert_help(request: Request) -> str:
+        """폰에서 인증서를 신뢰시키는 절차 — 접속이 '연결할 수 없음'일 때의 안내."""
+        origin = str(request.base_url).rstrip("/")
+        return f"""<!doctype html><html lang="ko"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>폰에서 접속하기</title>
+<style>body{{font-family:-apple-system,sans-serif;max-width:40rem;margin:2rem auto;
+padding:0 1.2rem;line-height:1.7;color:#222}}code{{background:#f2f2f7;padding:.15rem .4rem;
+border-radius:.3rem;font-size:.92em}}ol li{{margin:.6rem 0}}a.btn{{display:inline-block;
+background:#0a84ff;color:#fff;padding:.7rem 1.2rem;border-radius:.6rem;text-decoration:none;
+margin:.6rem 0}}</style>
+<h2>폰에서 이 서버에 접속하기</h2>
+<p>이 서버는 <b>자체 서명 인증서</b>로 HTTPS를 씁니다. 폰이 이 인증서를 신뢰하지
+않으면 페이지가 열려도 <b>마이크가 열리지 않습니다</b>(iOS·Android 모두).</p>
+<a class="btn" href="{origin}/cert">인증서 내려받기</a>
+<h3>iPhone</h3>
+<ol>
+<li>위 버튼으로 인증서를 내려받습니다(Safari가 '이 프로파일을 다운로드하겠습니까'를
+물으면 허용).</li>
+<li><b>설정 → 일반 → VPN 및 기기 관리 → 다운로드된 프로파일</b>에서 설치합니다.</li>
+<li><b>설정 → 일반 → 정보 → 인증서 신뢰 설정</b>에서 이 인증서를 <b>켬</b>으로
+바꿉니다. (이 단계를 빼면 계속 신뢰되지 않습니다)</li>
+<li>주소창에 <code>{origin}/live</code>를 엽니다.</li>
+</ol>
+<h3>Android</h3>
+<ol>
+<li>인증서를 내려받아 <b>설정 → 보안 → 암호화 및 사용자 인증 정보 → 인증서 설치
+→ CA 인증서</b>로 설치합니다.</li>
+<li>Chrome에서 <code>{origin}/live</code>를 엽니다.</li>
+</ol>
+<p>브라우저 경고에서 <b>고급 → 계속</b>으로 페이지를 열 수는 있지만, 그 상태로는
+마이크가 열리지 않습니다(인증서 신뢰가 먼저입니다).</p>
+</html>"""
 
     @app.get("/", response_class=HTMLResponse)
     def index_page():
