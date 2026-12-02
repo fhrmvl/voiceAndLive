@@ -27,13 +27,15 @@ class FakeBackend:
         self.reply = reply
         self.stream = stream
         self.calls: list[tuple[str, str]] = []
+        self.temperatures: list[float] = []
 
     def generate(self, system, prompt):
         self.calls.append((system, prompt))
         return self.reply
 
-    def stream_generate(self, system, prompt):
+    def stream_generate(self, system, prompt, *, temperature=0):
         self.calls.append((system, prompt))
+        self.temperatures.append(temperature)
         for token in self.reply.split(" "):
             yield token + " "
 
@@ -62,6 +64,30 @@ def test_evidence_mode_keeps_refusing_without_evidence():
     assert final.status == "not_found"
     assert final.model_called is False
     assert backend.calls == []  # 모델을 부르지 않았다
+
+
+def test_evidence_drops_question_itself_from_evidence():
+    """질문 자신을 근거로 주면 모델이 그대로 베낀다 — 근거에서 뺀다(Issue #39 실측).
+
+    실측: 세션에 질문 한 문장만 있던 근거 모드에서 "오늘 기분이 어떠세요?"에
+    "오늘 기분이 어떠세요?"라고 답했다.
+    """
+    segments = [
+        {"start": 0, "end": 1, "text": "회의는 몇 시에 시작해요?"},
+        {"start": 1, "end": 2, "text": "회의는 다음 주 월요일 오전 열 시에 시작합니다."},
+    ]
+    answerer = LiveAnswerer(FakeBackend())
+    picked = answerer.pick_evidence("회의는 몇 시에 시작해요?", segments)
+    assert [item["text"] for item in picked] == [
+        "회의는 다음 주 월요일 오전 열 시에 시작합니다."
+    ]
+
+
+def test_evidence_falls_back_when_question_is_the_only_segment():
+    """질문뿐인 세션은 근거를 비우지 않는다 — 모델을 아예 안 부르게 되기 때문."""
+    segments = [{"start": 0, "end": 1, "text": "오늘 기분이 어떠세요?"}]
+    picked = LiveAnswerer(FakeBackend()).pick_evidence("오늘 기분이 어떠세요?", segments)
+    assert [item["text"] for item in picked] == ["오늘 기분이 어떠세요?"]
 
 
 def test_chat_mode_answers_without_evidence():
@@ -116,6 +142,72 @@ def test_chat_mode_rejects_empty_question():
 
     with pytest.raises(AskRejected):
         list(LiveAnswerer(FakeBackend()).answer("   ", [], mode=MODE_CHAT))
+
+
+def test_chat_mode_drops_sentences_with_foreign_script():
+    """자유 대화도 한자·가나 문장은 화면·음성에 남기지 않는다(Issue #39 AC-3).
+
+    실측 회귀: 게이트 없이 토큰을 그대로 보내 `谢谢！`가 화면에 그대로 뜨고
+    최종 답에는 `괜찮아요,`처럼 뚫린 문장이 남았다.
+    """
+    backend = FakeBackend(reply="안녕하세요. 오늘은 괜찮아요. 谢谢！내일 봐요.")
+    events = list(LiveAnswerer(backend).answer("인사해 줘", [], mode=MODE_CHAT))
+    shown = "".join(v for k, v in events if k == "delta")
+    final = events[-1][1]
+    assert "谢" not in shown and "谢" not in final.answer
+    assert final.answer == "안녕하세요. 오늘은 괜찮아요. 내일 봐요."
+    assert any("谢" in word for word in final.unsupported)
+
+
+def test_chat_mode_rejects_answer_with_only_foreign_script():
+    """외국 문자인 문장만 뱉으면 빈 답을 보여 주지 않고 다시 말해 달라고 한다."""
+    from voicetotext.live import AskRejected
+
+    with pytest.raises(AskRejected):
+        list(LiveAnswerer(FakeBackend(reply="好的，没问题。")).answer("괜찮아?", [], mode=MODE_CHAT))
+
+
+def test_chat_mode_still_keeps_numbers():
+    """숫자 검사는 여전히 끈다 — 일상 대화의 숫자를 걸러 내면 대화가 끊긴다(#38 AC-5)."""
+    final = _run(
+        LiveAnswerer(FakeBackend(reply="세 시에 만나요.")), "몇 시에 만날까?", mode=MODE_CHAT
+    )
+    assert "세 시" in final.answer
+    assert final.unsupported == []
+
+
+class RetryBackend(FakeBackend):
+    """첫 요청은 중국어만, 두 번째는 한국어로 답하는 백엔드(Issue #40 실측)."""
+
+    def __init__(self, replies):
+        super().__init__()
+        self.replies = list(replies)
+
+    def stream_generate(self, system, prompt, *, temperature=0):
+        self.calls.append((system, prompt))
+        self.temperatures.append(temperature)
+        reply = self.replies[min(len(self.calls) - 1, len(self.replies) - 1)]
+        for token in reply.split(" "):
+            yield token + " "
+
+
+def test_chat_mode_retries_when_model_replies_in_foreign_script_only():
+    """중국어만 뱉은 답은 버리고 **한 번** 다시 묻는다(Issue #40 실측 3/9)."""
+    backend = RetryBackend(["好的，没问题。", "오늘은 괜찮아요."])
+    final = _run(LiveAnswerer(backend), "점심 뭐 먹을까?", mode=MODE_CHAT)
+    assert final.answer == "오늘은 괜찮아요."
+    # 두 번째는 온도를 올려 다른 표본을 뽑는다 — 0이면 같은 실패를 반복한다.
+    assert backend.temperatures == [0, 1.0]
+
+
+def test_chat_mode_fails_after_two_foreign_only_replies():
+    """두 번 다 실패하면 빈 답을 보여 주지 않고 실패로 알린다."""
+    from voicetotext.live import AskRejected
+
+    backend = RetryBackend(["好的。", "没问题。"])
+    with pytest.raises(AskRejected):
+        list(LiveAnswerer(backend).answer("점심 뭐 먹을까?", [], mode=MODE_CHAT))
+    assert len(backend.calls) == 2
 
 
 # ---------------------------------------------------------------- 서버 연결
