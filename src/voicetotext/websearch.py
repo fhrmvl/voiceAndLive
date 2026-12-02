@@ -1,38 +1,61 @@
-"""웹 검색 — 날씨·일반 지식 질문에 '지금 사실'을 붙인다(Issue #43).
+"""웹 검색 — 날씨·환율·주가·뉴스·일반 지식에 '지금 사실'을 붙인다(Issue #43·#44).
 
 원칙
 ----
 * **기본은 꺼짐**(``VT_WEB_SEARCH=1``로 켠다). 꺼져 있으면 이 모듈은
   아무 요청도 보내지 않는다.
-* 키·가입·유료 API를 쓰지 않는다. 공개 API 두 곳만 쓴다:
+* 키·가입·유료 API를 쓰지 않는다. 열려 있는 곳만 쓴다:
 
-  - **Open-Meteo** (날씨) — 위경도로 현재 기온·상태. 키 불필요.
-  - **한국어 위키백과** (일반 지식) — 요약 발췌. 키 불필요.
+  - **Open-Meteo** (날씨) — 위경도로 현재 기온·상태.
+  - **한국어 위키백과** (일반 지식) — 요약 발췌.
+  - **ExchangeRate-API·Frankfurter** (환율) — ``market.py``.
+  - **네이버 금융 폴링 JSON** (주가·지수) — ``market.py``.
+  - **연합뉴스·BBC 코리아 RSS** (뉴스) — ``news.py``.
 
-* 밖으로 나가는 것은 **질문에서 뽑은 검색어·지명뿐**이다. 오디오, 전사문
-  전문, 회의 내용은 나가지 않는다.
+* 밖으로 나가는 것은 **지명·통화 코드·종목 코드·섹션** 정도다. 질문 문장,
+  오디오, 전사문, 회의 내용은 나가지 않는다.
 * 어떤 실패(시간 초과·오류·결과 없음)도 예외를 올리지 않는다 — 라이브 답이
   검색 때문에 깨지면 안 된다. 실패는 ``None``으로 돌려주고 부르는 쪽이
   모델 단독 답으로 돌아간다.
 
-날씨 값은 모델이 아니라 **API 응답에서 직접** 문장을 만든다. 작은 모델에게
-숫자를 옮겨 적게 하면 지어낼 위험이 있기 때문이다(#37).
+날씨·환율·주가 값은 모델이 아니라 **API 응답에서 직접** 문장을 만든다. 작은
+모델에게 숫자를 옮겨 적게 하면 지어낼 위험이 있기 때문이다(#37).
+
+'네이버·다음에서 검색해 오면 되지 않나'는 요청(#44)은 **받지 않는다**: 두 검색
+페이지 모두 robots.txt가 ``Disallow: /``이고 네이버는 RAG 목적 수집을 명시적으로
+금지한다. 대신 검색 없이도 얻을 수 있는 데이터 주소를 쓴다.
 """
 
 from __future__ import annotations
 
-import json
+import json  # noqa: F401 - 시험이 _get_json을 갈아 끼울 때 쓴다
 import logging
 import re
-import urllib.parse
-import urllib.request
+import urllib.parse  # noqa: F401 - 같은 이유로 남긴다
+import urllib.request  # noqa: F401
 
+from .fetch import get_json as _get_json
+from .market import (
+    fx_line,
+    fx_sentence,
+    is_fx_question,
+    is_stock_question,
+    stock_line,
+    stock_sentence,
+)
+from .news import headlines, is_news_question, news_lines, news_sentence
+
+# fetch.py와 같은 이름이다 — 한 곳에서 로그를 걸어 두면 전부 잡힌다.
 log = logging.getLogger("voicetotext.websearch")
 
 __all__ = [
     "lookup",
+    "direct_answer",
     "is_weather_question",
     "is_fact_question",
+    "is_fx_question",
+    "is_stock_question",
+    "is_news_question",
     "extract_place",
     "weather_line",
     "wiki_summary",
@@ -136,6 +159,22 @@ _PLACE_LEAD = (
 )
 
 
+# 우리 일정·상황을 묻는 말 — 위키백과를 뒤져도 답이 없다(오히려 엉뚱한 문서가 온다).
+_OUR_WORDS = (
+    "회의",
+    "일정",
+    "우리",
+    "내일 우리",
+    "이번 주",
+    "몇 시",
+    "점심",
+    "저녁",
+    "배고",
+    "피곤",
+    "기분",
+)
+
+
 def is_weather_question(question: str) -> bool:
     """날씨를 묻는 질문인가."""
     text = (question or "").strip()
@@ -146,11 +185,14 @@ def is_fact_question(question: str) -> bool:
     """위키백과를 찾아볼 만한 **사실** 질문인가.
 
     "오늘 기분이 어때?" 같은 대화·감정 질문에 위키 요약을 붙이면 엉뚱한 문서가
-    답에 섞인다(실측: 기분 질문 → '복면가왕'). 정의·설명을 묻는 말이 있을 때만
-    찾는다.
+    답에 섞인다(실측: 기분 질문 → '복면가왕', 회의 시간 질문 → '가요무대').
+    정의·설명을 묻는 말이 있고, **우리 상황을 묻는 말이 없을 때만** 찾는다.
     """
     text = (question or "").strip()
     if not text:
+        return False
+    # 우리 일정·상황을 묻는 말 — 위키백과에 답이 있을 수 없다.
+    if any(word in text for word in _OUR_WORDS):
         return False
     return any(
         marker in text
@@ -210,24 +252,6 @@ def extract_place(question: str) -> str:
             continue
         return candidate
     return ""
-
-
-def _get_json(url: str, params: dict, timeout: float) -> dict | None:
-    """GET JSON — 어떤 실패도 예외로 올리지 않는다."""
-    query = urllib.parse.urlencode(params)
-    request = urllib.request.Request(
-        f"{url}?{query}", headers={"User-Agent": "voicetotext/0.1 (local)"}
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
-            raw = response.read(1_000_000)
-        data = json.loads(raw.decode("utf-8", "replace"))
-    except Exception as exc:  # noqa: BLE001 - 검색 실패가 답을 깨면 안 된다
-        # AC-5: 실패는 답을 깨지 않고 모델 단독 답으로 돌아가되, 서버 로그에는 남긴다.
-        # 주소는 남기지 않는다 — 검색어·지명이 로그 파일에 쌓이면 안 된다.
-        log.info("웹검색 요청 실패(%s): %s", type(exc).__name__, exc)
-        return None
-    return data if isinstance(data, dict) else None
 
 
 def _geocode(place: str, timeout: float) -> dict | None:
@@ -356,35 +380,85 @@ def _wiki_query(question: str) -> str:
     return " ".join(text.split()).strip()
 
 
-def format_block(lines: list[str]) -> str:
+def format_block(lines: list[str], *, header: str | None = None) -> str:
     """모델에게 줄 외부 정보 블록. 빈 목록이면 빈 문자열."""
     items = [line.strip() for line in lines if (line or "").strip()]
     if not items:
         return ""
     body = "\n".join(f"- {item}" for item in items)
-    return f"웹에서 방금 확인한 정보(이 정보만 사실로 쓴다):\n{body}"
+    title = header or "웹에서 방금 확인한 정보(이 정보만 사실로 쓴다):"
+    return f"{title}\n{body}"
+
+
+# 종류마다 모델에게 다른 지시를 준다. 뉴스는 **요약하지 말고 전하게** 해야
+# 7b가 해설을 지어내지 않는다(실측: 그냥 주면 "이는 …을 보여주는 것 같습니다").
+NEWS_HEADER = (
+    "방금 확인한 뉴스 헤드라인이다. 이 중 두 개만 골라 제목에 적힌 사실만으로 "
+    "전한다. 요약·해설·추측을 덧붙이지 않고, 헤드라인에 없는 내용은 말하지 않는다:"
+)
+
+
+def direct_answer(question: str, *, timeout: float = 3.0) -> tuple[str, list[str]] | None:
+    """모델을 거치지 않고 **바로 답할 수 있는** 질문인가(Issue #44).
+
+    환율·주가·뉴스는 값이 문장 하나짜리이고 정답이 이미 숫자·제목으로 정해져
+    있다. 모델에 넘기면 7b가 숫자를 그럴듯하게 다듬거나 제목을 이어 붙여
+    문장을 깨트렸다(실측: "...검거오세훈 시장, 적십자사...", "경제 뉴스"는
+    한자(與특위)가 섞였다는 이유로 실패). 그래서 이 셋은 **데이터에서 바로**
+    문장을 만든다.
+
+    날씨·위키는 모델을 거친다 — 숫자를 섞어 자연스럽게 풀어야 하고, 위키는
+    요약이 문단이라 문장 하나로 끝나지 않는다.
+    """
+    question = (question or "").strip()
+    if not question:
+        return None
+    if is_fx_question(question):
+        got = fx_sentence(question, timeout)
+        return (got[0], [got[1]]) if got else None
+    if is_stock_question(question):
+        got = stock_sentence(question, timeout)
+        return (got[0], [got[1]]) if got else None
+    if is_news_question(question):
+        got = news_sentence(question, timeout=timeout)
+        return (got[0], [item.strip() for item in got[1].split(",") if item.strip()]) if got else None
+    return None
 
 
 def lookup(question: str, *, default_place: str = "서울", timeout: float = 3.0) -> tuple[str, list[str]]:
     """질문 하나로 외부 정보를 모은다.
 
     돌려주는 것: ``(블록, 출처 목록)``. 블록이 빈 문자열이면 쓸 정보가 없었다.
+
+    순서에 이유가 있다. 날씨(가장 구체적) → 시세 → 뉴스 → 일반 지식. 앞에서
+    정보를 얻었으면 뒤는 부르지 않는다 — 바깥으로 나가는 요청을 줄이고, 엉뚱한
+    문서가 답에 섞이는 것을 막는다.
     """
-    lines: list[str] = []
-    sources: list[str] = []
     if is_weather_question(question):
         place = extract_place(question) or default_place
         line = weather_line(place, timeout)
         if line:
-            lines.append(line)
-            sources.append(SOURCE_WEATHER)
-        else:
-            log.info("날씨를 가져오지 못했다 — 모델 단독 답으로 간다")
-    elif is_fact_question(question):
+            return format_block([line]), [SOURCE_WEATHER]
+        log.info("날씨를 가져오지 못했다 — 모델 단독 답으로 간다")
+        return "", []
+    for check, fetch in ((is_fx_question, fx_line), (is_stock_question, stock_line)):
+        if check(question):
+            got = fetch(question, timeout)
+            if got:
+                line, source = got
+                return format_block([line]), [source]
+            log.info("시세를 가져오지 못했다 — 모델 단독 답으로 간다")
+            return "", []
+    if is_news_question(question):
+        block, source_text = news_lines(question, timeout=timeout)
+        if block:
+            sources = [item.strip() for item in source_text.split(",") if item.strip()]
+            return format_block([block], header=NEWS_HEADER), sources
+        log.info("헤드라인을 가져오지 못했다 — 모델 단독 답으로 간다")
+        return "", []
+    if is_fact_question(question):
         summary = wiki_summary(question, timeout)
         if summary:
-            lines.append(summary)
-            sources.append(SOURCE_WIKI)
-        else:
-            log.info("위키백과 요약이 없다 — 모델 단독 답으로 간다")
-    return format_block(lines), sources
+            return format_block([summary]), [SOURCE_WIKI]
+        log.info("위키백과 요약이 없다 — 모델 단독 답으로 간다")
+    return "", []

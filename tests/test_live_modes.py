@@ -137,6 +137,56 @@ def test_chat_mode_streams_tokens():
     assert "첫" in "".join(deltas)
 
 
+# ---------------------------------------------------------------- 시세·뉴스 바로 답하기
+
+def test_chat_mode_answers_market_questions_without_the_model():
+    """환율·주가·뉴스는 데이터에서 바로 답한다(Issue #44).
+
+    실측: 7b에 맡기면 숫자를 다듬고 헤드라인을 이어 붙여 문장이 깨졌다.
+    """
+    backend = FakeBackend()
+    answerer = LiveAnswerer(
+        backend,
+        web_search=True,
+        web_direct=lambda q: ("지금 1달러는 1,327.18원입니다.", ["ExchangeRate-API"]),
+    )
+    final = _run(answerer, "달러 환율 얼마야?", mode=MODE_CHAT)
+    assert final.answer == "지금 1달러는 1,327.18원입니다."
+    assert final.sources == ["ExchangeRate-API"]
+    assert final.model_called is False
+    assert backend.calls == []  # 모델을 부르지 않았다
+
+
+def test_direct_answer_is_not_used_in_evidence_mode():
+    """회의 근거 모드는 시세·뉴스를 섞지 않는다 — 회의 밖 사실이 답이 되면 안 된다."""
+    called: list[str] = []
+    answerer = LiveAnswerer(
+        FakeBackend(), web_search=True, web_direct=lambda q: called.append(q) or ("x", [])
+    )
+    final = _run(answerer, "달러 환율 얼마야?", [])
+    assert final.status == "not_found"
+    assert called == []
+
+
+def test_direct_answer_failure_falls_back_to_the_model():
+    """외부 값이 없으면 지어내지 않고 모델 대화로 돌아간다(실패는 답을 깨지 않는다)."""
+    backend = FakeBackend(reply="지금은 시세를 확인하지 못했어요.")
+    answerer = LiveAnswerer(backend, web_search=True, web_direct=lambda q: None)
+    final = _run(answerer, "달러 환율 얼마야?", mode=MODE_CHAT)
+    assert final.status == "answered"
+    assert final.model_called is True
+
+
+def test_direct_answer_is_off_when_web_search_is_off():
+    """웹검색이 꺼져 있으면 시세·뉴스도 묻지 않는다(AC-1)."""
+    called: list[str] = []
+    answerer = LiveAnswerer(
+        FakeBackend(), web_search=False, web_direct=lambda q: called.append(q) or ("x", [])
+    )
+    _run(answerer, "달러 환율 얼마야?", mode=MODE_CHAT)
+    assert called == []
+
+
 def test_chat_mode_rejects_empty_question():
     from voicetotext.live import AskRejected
 

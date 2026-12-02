@@ -25,6 +25,7 @@ from functools import partial
 from .ask import SentenceGate, evidence_block, rank_segments, strip_citations
 from .config import Settings
 from .summarize import SummaryError, build_summarizer
+from .tts import split_sentences
 
 # 스트리밍이므로 JSON 형식을 요구하지 않는다 — 답을 바로 쓰게 하면 토큰이
 # 나왔을 때 그 자리에서 보여 줄 수 있다.
@@ -152,6 +153,7 @@ class LiveAnswerer:
         web_place: str = "서울",
         web_timeout: float = 3.0,
         web_lookup=None,
+        web_direct=None,
     ) -> None:
         self.backend = backend
         self.evidence_limit = max(1, int(evidence_limit))
@@ -161,6 +163,7 @@ class LiveAnswerer:
         self.web_timeout = float(web_timeout)
         # 시험에서 진짜 네트워크를 쓰지 않게 갈아 끼울 수 있다.
         self._web_lookup = web_lookup
+        self._web_direct = web_direct
 
     def _search(self, question: str) -> tuple[str, list[str]]:
         """외부 정보 블록·출처. 꺼져 있으면 빈 값. 실패해도 답을 깨지 않는다."""
@@ -179,6 +182,22 @@ class LiveAnswerer:
             return lookup(question)
         except Exception:  # noqa: BLE001 - 검색 실패로 라이브 답을 잃지 않는다
             return "", []
+
+    def _direct(self, question: str) -> tuple[str, list[str]] | None:
+        """모델 없이 데이터로 바로 답하는 질문(환율·주가·뉴스, Issue #44).
+
+        검색이 꺼져 있으면 ``None`` — 밖으로 나가지 않는다.
+        """
+        if not self.web_search:
+            return None
+        if self._web_direct is not None:  # 시험이 갈아 끼우는 자리
+            return self._web_direct(question)
+        from .websearch import direct_answer
+
+        try:
+            return direct_answer(question, timeout=self.web_timeout)
+        except Exception:  # noqa: BLE001
+            return None
 
     def pick_evidence(self, question: str, segments: list[dict]) -> list[dict]:
         """세션의 확정 세그먼트에서 질문과 겹치는 것을 골라 근거로 만든다.
@@ -229,6 +248,22 @@ class LiveAnswerer:
         if not question:
             raise AskRejected("질문이 비어 있습니다")
         yield "evidence", []
+        # 환율·주가·뉴스는 **데이터에서 바로** 답한다(Issue #44). 7b에 맡겼더니
+        # 숫자를 다듬고 헤드라인을 이어 붙여 문장을 깨뜨렸다.
+        direct = self._direct(question)
+        if direct is not None:
+            answer, sources = direct
+            for sentence in split_sentences(answer):
+                yield "delta", sentence + " "
+            yield "done", LiveAnswer(
+                question=question,
+                answer=answer,
+                status="answered",
+                evidence=[],
+                model_called=False,
+                sources=list(sources),
+            )
+            return
         past = []
         for turn in (history or [])[-8:]:  # 최근 몇 마디만 준다 — 작은 모델의 한계
             who = "사용자" if turn.get("role") == "user" else "나"
