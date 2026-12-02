@@ -185,6 +185,18 @@ class Settings:
     ask_evidence_limit: int = field(
         default_factory=partial(_int, "VT_ASK_EVIDENCE_LIMIT", 5)
     )
+    # 웹 검색(Issue #43): 날씨·사실 질문에 키 없는 공개 API로 '지금 사실'을
+    # 붙인다. **기본은 꺼짐** — 오디오·전사문은 나가지 않지만 질문 속 검색어가
+    # 밖으로 나가므로 스스로 켜야 한다. 켜려면 VT_WEB_SEARCH=1.
+    web_search: bool = field(default_factory=partial(_flag, "VT_WEB_SEARCH"))
+    # 지명을 못 뽑은 날씨 질문에 쓸 기본 지역.
+    web_search_place: str = field(
+        default_factory=partial(_env, "VT_WEB_SEARCH_PLACE", "서울")
+    )
+    # 검색 요청 제한 시간(초) — 라이브 답이 검색 때문에 늦어지면 안 된다.
+    web_search_timeout: float = field(
+        default_factory=partial(_float, "VT_WEB_SEARCH_TIMEOUT", 3.0)
+    )
     # 노트 연동(Issue #14): Obsidian·Notion이 읽는 Markdown·JSON을 두는 폴더.
     # 비우면 data_dir/notes — Obsidian vault의 하위 폴더를 지정해 바로 볼 수 있다.
     note_export_dir: str = field(default_factory=partial(_env, "VT_NOTE_DIR", ""))

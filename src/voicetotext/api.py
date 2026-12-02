@@ -321,7 +321,13 @@ def create_app(
         from .live import LiveAnswerer, build_live_backend
 
         backend = live_asker if live_asker is not None else build_live_backend(settings)
-        return LiveAnswerer(backend, evidence_limit=settings.ask_evidence_limit)
+        return LiveAnswerer(
+            backend,
+            evidence_limit=settings.ask_evidence_limit,
+            web_search=settings.web_search,
+            web_place=settings.web_search_place,
+            web_timeout=settings.web_search_timeout,
+        )
 
     @app.get("/health")
     def health() -> dict:
@@ -1239,6 +1245,9 @@ margin:.6rem 0}}</style>
                     "language": session.language,
                     "detection_skipped": session.detection_skipped,
                     "mode": live_mode,
+                    # 웹 검색이 켜져 있는지 화면에 알린다 — 검색어가 밖으로
+                    # 나가는 기능이라 사용자가 알고 있어야 한다(Issue #43).
+                    "web_search": bool(settings.web_search),
                 }
             )
 

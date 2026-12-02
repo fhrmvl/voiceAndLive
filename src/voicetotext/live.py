@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from functools import partial
 
 from .ask import SentenceGate, evidence_block, rank_segments, strip_citations
 from .config import Settings
@@ -107,6 +108,8 @@ class LiveAnswer:
     model_called: bool = False
     model: str = ""
     backend: str = ""
+    # 웹 검색으로 붙인 사실의 출처(Issue #43) — 비었으면 검색을 안 썼다.
+    sources: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict:
         return {
@@ -118,6 +121,7 @@ class LiveAnswer:
             "model_called": self.model_called,
             "model": self.model,
             "backend": self.backend,
+            "sources": list(self.sources),
         }
 
 
@@ -139,9 +143,42 @@ class LiveAnswerer:
 
     확정 세그먼트로 근거를 고르고, 모델을 **스트리밍**으로 받는다."""
 
-    def __init__(self, backend, *, evidence_limit: int = 5) -> None:
+    def __init__(
+        self,
+        backend,
+        *,
+        evidence_limit: int = 5,
+        web_search: bool = False,
+        web_place: str = "서울",
+        web_timeout: float = 3.0,
+        web_lookup=None,
+    ) -> None:
         self.backend = backend
         self.evidence_limit = max(1, int(evidence_limit))
+        # 웹 검색(Issue #43) — **기본은 꺼짐**. 켜져 있을 때만 밖으로 나간다.
+        self.web_search = bool(web_search)
+        self.web_place = str(web_place or "서울")
+        self.web_timeout = float(web_timeout)
+        # 시험에서 진짜 네트워크를 쓰지 않게 갈아 끼울 수 있다.
+        self._web_lookup = web_lookup
+
+    def _search(self, question: str) -> tuple[str, list[str]]:
+        """외부 정보 블록·출처. 꺼져 있으면 빈 값. 실패해도 답을 깨지 않는다."""
+        if not self.web_search:
+            return "", []
+        lookup = self._web_lookup
+        if lookup is None:
+            from .websearch import lookup as default_lookup
+
+            lookup = partial(
+                default_lookup,
+                default_place=self.web_place,
+                timeout=self.web_timeout,
+            )
+        try:
+            return lookup(question)
+        except Exception:  # noqa: BLE001 - 검색 실패로 라이브 답을 잃지 않는다
+            return "", []
 
     def pick_evidence(self, question: str, segments: list[dict]) -> list[dict]:
         """세션의 확정 세그먼트에서 질문과 겹치는 것을 골라 근거로 만든다.
@@ -198,6 +235,14 @@ class LiveAnswerer:
             text = str(turn.get("text", "") or "").strip()
             if text:
                 past.append(f"{who}: {text}")
+        block, sources = self._search(question)
+        if block:
+            # 외부 정보를 **시스템 쪽**에 붙인다 — 사용자 말처럼 보이면 모델이
+            # 그것을 되풀이한다. 숫자는 이미 문장으로 와 있으므로(websearch)
+            # 모델은 옮겨 적기만 한다(#43 AC-3).
+            system = f"{CHAT_SYSTEM}\n\n{block}"
+        else:
+            system = CHAT_SYSTEM
         prompt = CHAT_PROMPT.format(
             history="\n".join(past) if past else "(아직 없음)", question=question
         )
@@ -208,7 +253,7 @@ class LiveAnswerer:
             gate = SentenceGate("", check_numbers=False)
             try:
                 for token in self._tokens(
-                    CHAT_SYSTEM, prompt, temperature=0 if attempt == 0 else 1.0
+                    system, prompt, temperature=0 if attempt == 0 else 1.0
                 ):
                     for sentence in gate.feed(token):
                         yield "delta", sentence + " "
@@ -229,6 +274,7 @@ class LiveAnswerer:
                     model_called=True,
                     model=getattr(self.backend, "model", "") or "",
                     backend=getattr(self.backend, "name", "") or "",
+                    sources=list(sources),
                 )
                 return
             if not dropped:
