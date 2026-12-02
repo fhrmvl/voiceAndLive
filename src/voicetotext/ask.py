@@ -122,9 +122,11 @@ def clean_korean(text: str) -> str:
     return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
 
 
-# 답을 문장으로 나눈다 — 인용부호 안의 마침표(``"1.2억."``)에서 자르지 않게
-# 따옴표 구간을 보호한다.
-_SENTENCE_SPLIT = re.compile(r"(?<=[.!?。？！])\s+")
+# 답을 문장으로 나눈다. 마침표·물음표·느낌표는 **뒤에 공백이 있을 때만** 자른다
+# (``1.2억``의 소수점에서 자르지 않게). 한중일 문장부호(。！？)는 공백 없이 붙는
+# 것이 정상이라 그 자리에서 바로 자른다 — 안 그러면 ``谢谢！내일 봐요.``가 한
+# 문장으로 남아 멀쩡한 뒷문장까지 함께 버려진다(Issue #39).
+_SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+|(?<=[。！？])")
 
 
 # 다른 문자권 글자(한자·가나 등) — 문장 안에 섞이면 그 문장을 통째로 뺀다(Issue #39).
@@ -188,8 +190,12 @@ class SentenceGate:
     합성하므로(#32) 첫 소리가 늦어지지 않는다.
     """
 
-    def __init__(self, source: str) -> None:
-        self.source = source
+    def __init__(self, source: str, *, check_numbers: bool = True) -> None:
+        self.source = source or ""
+        # 자유 대화 모드는 지어낸 수치 검사를 하지 않는다(Issue #38 AC-5).
+        # 그래도 **다른 문자권 글자**가 섞인 문장은 버려야 한다(Issue #39) —
+        # 화면에 谢谢！가 그대로 뜨고 TTS가 그것을 읽는 일을 막는다.
+        self.check_numbers = bool(check_numbers and source)
         self.buffer = ""
         self.kept: list[str] = []       # 내보낸 문장
         self.dropped: list[str] = []    # 지워진 문장에 든 근거 밖 말
@@ -226,7 +232,7 @@ class SentenceGate:
             sentence = clean_korean(strip_citations(raw_sentence)).strip()
             if not sentence:
                 continue
-            offenders = unsupported_terms(sentence, self.source)
+            offenders = unsupported_terms(sentence, self.source) if self.check_numbers else []
             if offenders:
                 for term in offenders:
                     if term not in self.dropped:

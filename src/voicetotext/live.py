@@ -18,9 +18,10 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
-from .ask import SentenceGate, clean_korean, evidence_block, rank_segments, strip_citations
+from .ask import SentenceGate, evidence_block, rank_segments, strip_citations
 from .config import Settings
 from .summarize import SummaryError, build_summarizer
 
@@ -32,9 +33,13 @@ LIVE_SYSTEM = (
 )
 
 LIVE_PROMPT = """아래는 지금 진행 중인 회의에서 말해진 문장들(근거)이다.
-근거에 있는 말만으로 한두 문장으로 답한다. 질문이 회의 중에 나온 것이면 그것을
-알려 주고, 근거에 답이 없으면 "아직 회의에서 정해지지 않았습니다"라고 답한다.
-근거에 없는 숫자·이름은 지어내지 않는다.
+근거에 있는 말만으로 한두 문장으로 답한다. 근거에 답이 없으면
+"아직 회의에서 정해지지 않았습니다"라고 답한다. 근거에 없는 숫자·이름은
+지어내지 않는다.
+
+**질문 문장을 그대로 답으로 베끼지 않는다.** 근거가 질문과 같은 말뿐이면
+그것은 질문을 되풀이하는 것이지 답이 아니다. 그때는 "아직 회의에서
+정해지지 않았습니다"라고 답한다.
 
 근거:
 {evidence}
@@ -62,17 +67,17 @@ def normalize_mode(value) -> str:
 
 
 CHAT_SYSTEM = (
-    "당신은 사용자와 음성으로 대화하는 상대다. 자연스러운 구어로 한두 문장만 "
-    "답한다. 모르면 모른다고 말하고, 없는 사실을 지어내지 않는다. "
-    "JSON 없이 말하듯이 바로 쓴다."
+    "당신은 사용자와 음성으로 대화하는 한국어 화자다. 반드시 한국어로만, "
+    "자연스러운 구어로 한두 문장 답한다. 중국어·영어·일본어를 섞지 않는다. "
+    "모르면 모른다고 말하고 없는 사실은 지어내지 않는다."
 )
 
-CHAT_PROMPT = """아래는 지금까지 나눈 대화다.
+# 지시를 프롬프트 **끝에 다시 쓰지 않는다** — 7b가 그 문장을 답으로 이어
+# 붙였다(실측: "…샐러드는 어떨까요? 말하듯이 한두 문장으로 답한다.").
+CHAT_PROMPT = """지금까지 나눈 대화:
 {history}
 
-사용자가 방금 한 말: {question}
-
-말하듯이 한두 문장으로 답한다."""
+사용자: {question}"""
 
 
 class AskRejected(RuntimeError):
@@ -124,16 +129,37 @@ def check_answer(answer: str, evidence: list[dict]) -> list[str]:
     return unsupported_terms(answer, source)
 
 
+def _flat(text: str) -> str:
+    """비교용 정규화 — 공백·문장부호·대소문자 차이를 없앤다."""
+    return re.sub(r"[\s.,!?~·\"'“”‘’()\[\]]+", "", (text or "")).lower()
+
+
 class LiveAnswerer:
-    """확정 세그먼트로 근거를 고르고, 모델을 **스트리밍**으로 받는다."""
+    """세션 전사를 근거로 라이브 질문에 답한다(Issue #23).
+
+    확정 세그먼트로 근거를 고르고, 모델을 **스트리밍**으로 받는다."""
 
     def __init__(self, backend, *, evidence_limit: int = 5) -> None:
         self.backend = backend
         self.evidence_limit = max(1, int(evidence_limit))
 
     def pick_evidence(self, question: str, segments: list[dict]) -> list[dict]:
-        """세션의 확정 세그먼트에서 질문과 겹치는 것을 골라 근거로 만든다."""
-        return rank_segments(question, segments, limit=self.evidence_limit)
+        """세션의 확정 세그먼트에서 질문과 겹치는 것을 골라 근거로 만든다.
+
+        질문 **자신**(라이브에서는 그 발화가 방금 확정 전사로 들어와 있다)은
+        근거에서 뺀다. 넣으면 모델이 질문을 그대로 베껴 답하고, 실측에서는
+        "오늘 기분이 어떠세요?"에 "오늘 기분이 어떠세요?"라고 답했다. 답할
+        내용이 없으면 "회의에서 말해지지 않았다"고 답하는 쪽이 맞다.
+        """
+        asked = _flat(question)
+        rest = [
+            item
+            for item in segments
+            if _flat(str(item.get("text", "") or "")) != asked
+        ]
+        # 질문 자신을 빼고 남는 근거가 **없으면** 원래대로 쓴다 — 발화 하나뿐인
+        # 세션에서 모델을 아예 안 부르면 아무 답도 못 한다.
+        return rank_segments(question, rest or segments, limit=self.evidence_limit)
 
     def answer(
         self,
@@ -175,31 +201,51 @@ class LiveAnswerer:
         prompt = CHAT_PROMPT.format(
             history="\n".join(past) if past else "(아직 없음)", question=question
         )
-        parts: list[str] = []
+        # 7b는 9번 중 3번꼴로 중국어만 뱉었다(실측: "점심 뭐 먹을까?" →
+        # "粝米饭怎么样…"). 정제가 그것을 버리면 답이 비므로 **한 번 더** 묻는다.
+        # 두 번째도 안 되면 그때는 실패로 알린다 — 같은 실패를 반복하지 않는다.
+        for attempt in range(2):
+            gate = SentenceGate("", check_numbers=False)
+            try:
+                for token in self._tokens(
+                    CHAT_SYSTEM, prompt, temperature=0 if attempt == 0 else 1.0
+                ):
+                    for sentence in gate.feed(token):
+                        yield "delta", sentence + " "
+            except SummaryError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                raise AskRejected(f"답변 모델 오류: {exc}") from exc
+            answer, dropped, tail = gate.finish()
+            if answer.strip():
+                for sentence in tail:
+                    yield "delta", sentence + " "
+                yield "done", LiveAnswer(
+                    question=question,
+                    answer=answer,
+                    status="answered",
+                    evidence=[],
+                    unsupported=dropped,
+                    model_called=True,
+                    model=getattr(self.backend, "model", "") or "",
+                    backend=getattr(self.backend, "name", "") or "",
+                )
+                return
+            if not dropped:
+                break  # 모델이 빈 응답 — 다시 물어도 같을 가능성이 높다
+        raise AskRejected("모델이 한국어로 답하지 못했습니다. 다시 말씀해 주세요.")
+
+    def _tokens(self, system: str, prompt: str, *, temperature: float = 0):
+        """백엔드 토큰 흐름 — 스트리밍이 없으면 한 번에 준 것을 나눠 준다."""
         stream = getattr(self.backend, "stream_generate", None)
-        try:
-            if callable(stream):
-                for token in stream(CHAT_SYSTEM, prompt):
-                    parts.append(token)
-                    yield "delta", token
-            else:
-                parts.append(self.backend.generate(CHAT_SYSTEM, prompt))
-        except SummaryError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            raise AskRejected(f"답변 모델 오류: {exc}") from exc
-        answer = clean_korean(strip_citations("".join(parts)))
-        if not answer.strip():
-            raise AskRejected("모델이 빈 응답을 주었습니다")
-        yield "done", LiveAnswer(
-            question=question,
-            answer=answer,
-            status="answered",
-            evidence=[],
-            model_called=True,
-            model=getattr(self.backend, "model", "") or "",
-            backend=getattr(self.backend, "name", "") or "",
-        )
+        if callable(stream):
+            try:
+                yield from stream(system, prompt, temperature=temperature)
+            except TypeError:
+                # 온도를 안 받는 백엔드(가짜·llama.cpp) — 그냥 부른다.
+                yield from stream(system, prompt)
+            return
+        yield self.backend.generate(system, prompt)
 
     def _answer_from_evidence(self, question: str, segments: list[dict]):
         """근거 없이 Generator로 답을 만들어 토큰을 흘린다.
