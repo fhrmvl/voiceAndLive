@@ -27,7 +27,7 @@ from test_stream import FakeEngine, silence_pcm, tone_pcm
 FAST = 0.3
 
 
-def _client(auto_ask_s: float, asker=None, **kwargs):
+def _client(auto_ask_s: float, asker=None, engine=None, **kwargs):
     settings = Settings(
         work_dir="/tmp/voicetotext-test", vad="energy",
         live_auto_ask_s=auto_ask_s, **kwargs
@@ -35,7 +35,7 @@ def _client(auto_ask_s: float, asker=None, **kwargs):
     return TestClient(
         create_app(
             settings=settings,
-            engine=FakeEngine("회의를 시작합니다"),
+            engine=engine if engine is not None else FakeEngine("회의를 시작합니다"),
             live_asker=asker if asker is not None else FakeAsker(),
         )
     )
@@ -47,6 +47,14 @@ def _say_and_stop(ws):
     assert ws.receive_json()["type"] == "final"
 
 
+def _hello_chat(ws):
+    """자유 대화 모드(챗)로 연결한다 — 게이트가 적용되는 쪽(#47)."""
+    ws.send_json({"session_id": None, "mode": "chat"})
+    ready = ws.receive_json()
+    assert ready["type"] == "ready"
+    assert ready["mode"] == "chat"
+
+
 def _drain_until(ws, types, timeout=6.0):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -54,6 +62,138 @@ def _drain_until(ws, types, timeout=6.0):
         if message["type"] in types:
             return message
     raise AssertionError(f"{types} 프레임이 오지 않았다")
+
+
+# ----------------------------------------------------------------- #47 — 질문 게이트
+
+
+def test_non_question_utterance_is_not_asked():
+    """자유대화에서 질문 형식이 없는 발화는 자동 질문이 되지 않는다(AC-1).
+
+    옆 사람의 '아 맞다'가 질문 문장이 되어 답까지 가는 것을 막는 것.
+    """
+
+    class NeighborEngine(FakeEngine):
+        def __init__(self):
+            super().__init__("아 맞다")
+
+    asker = FakeAsker()
+    client = _client(FAST, asker)
+    with client.websocket_connect("/stream") as ws:
+        _hello_chat(ws)
+        # 발화 → final(전사: '아 맞다') → 침묵 → 게이트가 막아 자동 질문 없음
+        ws.send_bytes(tone_pcm(0.6) + silence_pcm(1.2))
+        _drain_until(ws, {"final"})
+        time.sleep(FAST * 4)
+        assert asker.calls == 0, "질문 형식이 아닌 발화가 자동 질문이 됐다"
+        ws.send_text("stop")
+
+
+def test_question_markers_are_asked():
+    """'경제 뉴스 알려줘'처럼 요청 형식이 있는 발화는 자동 질문이 된다(AC-2)."""
+
+    class NewsEngine(FakeEngine):
+        def __init__(self):
+            super().__init__("경제 뉴스 알려줘")
+
+    asker = FakeAsker()
+    client = _client(FAST, asker, engine=NewsEngine())
+    with client.websocket_connect("/stream") as ws:
+        _hello_chat(ws)
+        ws.send_bytes(tone_pcm(0.6) + silence_pcm(1.2))
+        _drain_until(ws, {"final"})
+        auto = _drain_until(ws, {"auto_ask"})
+        assert auto["question"] == "경제 뉴스 알려줘"
+        # auto_ask 프레임은 답변 태스크 시작 **전**에 가므로 답까지 받아야 호출이
+        # 실제로 됐는지 확인가능하다.
+        done = _drain_until(ws, {"answer_done"})
+        assert done["status"] == "answered"
+        assert asker.calls == 1
+        ws.send_text("stop")
+
+
+def test_direct_answerable_utterance_is_asked():
+    """말끝이 '~해?'가 아니어도 '삼성전자 주가'처럼 시세 질문은 자동 질문(AC-3)."""
+
+    class StockEngine(FakeEngine):
+        def __init__(self):
+            super().__init__("삼성전자 주가")
+
+    asker = FakeAsker()
+    client = _client(FAST, asker, engine=StockEngine())
+    with client.websocket_connect("/stream") as ws:
+        _hello_chat(ws)
+        ws.send_bytes(tone_pcm(0.6) + silence_pcm(1.2))
+        _drain_until(ws, {"final"})
+        auto = _drain_until(ws, {"auto_ask"})
+        assert auto["question"] == "삼성전자 주가"
+        done = _drain_until(ws, {"answer_done"})
+        assert done["status"] == "answered"
+        assert asker.calls == 1
+        ws.send_text("stop")
+
+
+def test_auto_ask_uses_last_utterance_only():
+    """질문 문장은 마지막 확정 발화다 — 앞 전사가 붙지 않는다(AC-4)."""
+
+    class TwoUtterances:
+        """첫 발화: '삼성전자 주가', 두 번째 발화: '아 맞다'."""
+
+        name = "fake"
+        _texts = ["삼성전자 주가", "아 맞다"]
+        calls = 0
+
+        def available(self):
+            return True
+
+        def transcribe(self, wav_path):
+            index = min(self.calls, len(self._texts) - 1)
+            self.calls += 1
+            return self._texts[index]
+
+    asker = FakeAsker()
+    client = _client(FAST, asker, engine=TwoUtterances())
+    with client.websocket_connect("/stream") as ws:
+        _hello_chat(ws)
+        # 첫 발화: '삼성전자 주가' → 자동 질문
+        ws.send_bytes(tone_pcm(0.6) + silence_pcm(1.2))
+        _drain_until(ws, {"final"})
+        first = _drain_until(ws, {"auto_ask"})
+        assert first["question"] == "삼성전자 주가"
+        _drain_until(ws, {"answer_done"})
+        # 두 번째 발화(옆 사람): '아 맞다' → 질문 형식 없음 → 자동 질문 없음.
+        # 질문이 '삼성전자 주가 아 맞다'가 되어서도 안 된다.
+        ws.send_bytes(tone_pcm(0.6, amp=20_000) + silence_pcm(1.2))
+        _drain_until(ws, {"final"})
+        time.sleep(FAST * 4)
+        assert asker.calls == 1, "두 번째 발화에 자동 질문이 갔다"
+        ws.send_text("stop")
+
+
+def test_evidence_mode_and_explicit_ask_skip_gate():
+    """회의 근거 모드와 명시적 ask는 게이트를 거치지 않는다(AC-5)."""
+    asker = FakeAsker()
+    # 근거 모드: 질문 형식이 '회의를 시작합니다'에도 자동 질문이 온다(기존 동작).
+    client = _client(FAST, asker)
+    with client.websocket_connect("/stream") as ws:
+        ws.send_json({"session_id": None})  # 기본 모드 = evidence
+        ws.receive_json()
+        _say_and_stop(ws)
+        _drain_until(ws, {"auto_ask"})  # 게이트 없이 자동 질문
+        _drain_until(ws, {"answer_done"})
+        assert asker.calls == 1
+        ws.send_text("stop")
+
+    # 명시적 ask: 자유대화여도 게이트를 거치지 않는다(사용자가 직접 보낸 것).
+    asker = FakeAsker()
+    client = _client(0.0, asker)  # auto off
+    with client.websocket_connect("/stream") as ws:
+        _hello_chat(ws)
+        ws.send_json({"type": "ask", "question": "회의를 시작합니다"})
+        done = _drain_until(ws, {"answer_done"})
+        assert done["status"] == "answered"
+        assert asker.calls == 1
+        ws.send_text("stop")
 
 
 # ----------------------------------------------------------------- AC-1

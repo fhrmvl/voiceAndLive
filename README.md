@@ -439,7 +439,12 @@ ws.send(JSON.stringify({ type: "ask", question: "아까 예산 얼마로 정했�
 - 답변을 만드는 동안에도 오디오 수신·부분 전사가 계속된다(전사가 스레드에 있는 #22가
   전제). 실측 첫 토큰 1.48초(1.5B 모델), 근거 없는 질문은 0초에 `not_found`.
 - `id`(태스크)로 구분해 여러 질문을 동시에 던져도 섞이지 않는다.
-- 상세 검증: `docs/verification-issue-23.md`.
+- **자유 대화 모드**에서 침묵 감지 자동 질문은 **질문 형식**이 있는 발화만 질문으로
+  만든다(#47). 옆 사람이 "아 맞다"라고 말해도 자동 질문이 되지 않는다 —
+  의문어·요청 어미·시세/뉴스 질문(규칙, 모델 아님). 질문 문장은 세션 전체 전사가
+  아니라 **마지막 확정 발화**다. 근거 모드와 화면의 명시적 `ask`는 이 게이트를
+  거치지 않는다.
+- 상세 검증: `docs/verification-issue-23.md`, `docs/verification-issue-47.md`.
 
 ### 웹 검색 (날씨·환율·주가·뉴스·사실 질문)
 
@@ -492,7 +497,8 @@ VT_WEB_SEARCH=1 VT_WEB_SEARCH_PLACE=부산 \
 | 오늘 뉴스 알려줘 | 모름 | "지금 주요 소식은 이렇습니다. …" (헤드라인 3건) |
 
 상세 검증: `docs/verification-issue-43.md`, `docs/verification-issue-44.md`,
-`docs/verification-issue-45.md`, `docs/verification-issue-46.md`.
+`docs/verification-issue-45.md`, `docs/verification-issue-46.md`,
+`docs/verification-issue-47.md`.
 
 ## 노트 연동·공유 (Obsidian·Notion)
 
