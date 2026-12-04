@@ -1,0 +1,109 @@
+{
+  "schema_version": "1.3.0",
+  "taxonomy_version": "1.0.0",
+  "issue_id": "#37",
+  "title": "[Bug] api: 답변이 근거에 없는 수치를 지어내고 경고가 화면·음성에 드러나지 않는다 — [1] 근거 번호까지 그대로 읽힌다",
+  "template_profile": "bug-report",
+  "classification": {
+    "type": "bug",
+    "primary_component": "api",
+    "components": [
+      "api",
+      "ui"
+    ],
+    "quality_attributes": [
+      "reliability",
+      "accessibility"
+    ],
+    "rule_id": "TYPE-01",
+    "status": "validated"
+  },
+  "planning": {
+    "priority": "p0",
+    "severity": "critical",
+    "risk_level": "medium",
+    "phase": null,
+    "release_path": "normal"
+  },
+  "workflow": {
+    "state": "draft",
+    "owner": "agent::VOTX"
+  },
+  "evidence": {
+    "policy": "standard",
+    "required_types": [
+      "command-output"
+    ],
+    "state": "required"
+  },
+  "governance": {
+    "approval_policy": "standard",
+    "change_control": false,
+    "human_decisions": []
+  },
+  "contract_metadata": {
+    "semantic_revision": "r1",
+    "status": "candidate",
+    "predecessor_revision": null,
+    "revision_kind": "baseline",
+    "source_provenance": [
+      "2026-12-01 사용자 실측: '라이브 테스트 해봐.. 이상해 답변이'",
+      "실측 답변: '[1] 회의는 10시에 시작하나요. 예산은 100만 원으로 정했죠.' (근거: '회의는 몇 시에 시작하나요? 예산은 얼마로 정했죠?')",
+      "unsupported=['1','10','100'] — 코드는 잡았으나 화면에 표시하지 않음",
+      "src/voicetotext/web/live.html answer_done 처리 — unsupported·notes를 버린다"
+    ],
+    "stale_bindings": [],
+    "execution_authority_inherited": false
+  },
+  "scope": {
+    "include": [
+      "근거에 없는 수치가 답에 들어 있으면 화면에 경고를 붙이고, 경고가 있는 문장은 TTS로 읽지 않음",
+      "답변 본문에서 근거 인용 번호([1] 등)를 걷어내 화면·음성에 숫자로 읽히지 않게 함",
+      "답변 음성은 화면에 보이는 문장과 같은 글에서 만든다",
+      "실측 재현 절차와 검증 기록"
+    ],
+    "exclude": [
+      "모델 자체 교체·파인튜닝",
+      "근거 검색 알고리즘 개선"
+    ]
+  },
+  "acceptance_criteria": [
+    {
+      "id": "AC-1",
+      "statement": "답변에 근거에서 확인되지 않는 수치가 있으면 화면에 그 사실과 해당 말이 표시된다.",
+      "verification": "tests/test_live_answer_display.py + 브라우저 통합 테스트",
+      "evidence": []
+    },
+    {
+      "id": "AC-2",
+      "statement": "근거 인용 번호([1] 등)는 답변 본문에서 걷어내 화면에 남지 않는다.",
+      "verification": "단위 테스트 — '[1] 회의는 ...' → '회의는 ...'",
+      "evidence": []
+    },
+    {
+      "id": "AC-3",
+      "statement": "근거에 없는 수치가 든 문장은 TTS로 읽지 않는다(지어낸 값을 소리로 말하지 않는다).",
+      "verification": "answer_sentence가 경고 문장을 건너뛰는지 확인",
+      "evidence": []
+    },
+    {
+      "id": "AC-4",
+      "statement": "기존 테스트와 전체 스위트가 통과한다.",
+      "verification": "pytest tests/ -q",
+      "evidence": []
+    }
+  ],
+  "relations": {
+    "parent": null,
+    "depends_on": [
+      "#17",
+      "#23",
+      "#32"
+    ],
+    "blocks": [],
+    "related": [
+      "#31",
+      "#36"
+    ]
+  }
+}

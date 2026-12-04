@@ -1,0 +1,92 @@
+{
+  "schema_version": "1.3.0",
+  "taxonomy_version": "1.0.0",
+  "issue_id": "#45",
+  "title": "[Bug] api: 뉴스 답에 한자가 남아 TTS가 중국어로 넘어가고, '미국 뉴스'에 미국 기사가 1건뿐이다",
+  "template_profile": "bug-report",
+  "classification": {
+    "type": "bug",
+    "primary_component": "api",
+    "components": ["api"],
+    "quality_attributes": ["reliability", "accessibility"],
+    "rule_id": "TYPE-01",
+    "status": "validated"
+  },
+  "planning": {
+    "priority": "p1",
+    "severity": "major",
+    "risk_level": "low",
+    "phase": null,
+    "release_path": "normal"
+  },
+  "workflow": {"state": "draft", "owner": "agent::VOTX"},
+  "evidence": {
+    "policy": "standard",
+    "required_types": ["command-output"],
+    "state": "required"
+  },
+  "governance": {
+    "approval_policy": "standard",
+    "change_control": false,
+    "human_decisions": []
+  },
+  "contract_metadata": {
+    "semantic_revision": "r1",
+    "status": "candidate",
+    "predecessor_revision": null,
+    "revision_kind": "baseline",
+    "source_provenance": [
+      "#44 병합 직후 같은 코드를 실제 피드로 다시 돌린 실측(2026-12-02)",
+      "실측: 종합 피드 제목 120건 중 '與특위'·'美 대사'·'靑'·'賞'처럼 한자가 든 제목이 섞여 있었고, 그대로 답에 나갔다",
+      "실측: '미국 뉴스 알려줘' → 미국 관련 기사 1건(나머지는 홍역·기아 등 국내 기사)",
+      "실측: '경제 뉴스' → 종합 피드의 창원 포르쉐 사건이 섞여 나왔다(#44에서 섹션 피드만 보도록 고친 부분이 반영 안 됨)"
+    ],
+    "stale_bindings": [],
+    "execution_authority_inherited": false
+  },
+  "scope": {
+    "include": [
+      "뉴스 제목에 남은 한자를 한국어로 바꾸고, 다 바꾸지 못한 제목은 답에서 건너뛰기",
+      "나라를 물은 뉴스는 세계 피드까지 보고 거르기(후보를 넉넉히 모으기)",
+      "섹션을 물은 뉴스는 그 섹션 피드만 쓰기(종합 피드 섞임 방지)",
+      "회귀 테스트"
+    ],
+    "exclude": [
+      "영어 피드(BBC World·NPR·NYT) 추가 — 7b가 영어 헤드라인을 주면 중국어로 답한다(실측)",
+      "뉴스 본문 수집·요약",
+      "검색 페이지 크롤링"
+    ]
+  },
+  "acceptance_criteria": [
+    {
+      "id": "AC-1",
+      "statement": "뉴스 답에 한자·가나가 남지 않는다.",
+      "verification": "tests/test_news.py::test_hanja_only_titles_are_skipped",
+      "evidence": []
+    },
+    {
+      "id": "AC-2",
+      "statement": "흔한 한자는 한국어로 바꿔 제목을 살린다(與→여, 美→미).",
+      "verification": "tests/test_news.py::test_common_hanja_is_transliterated",
+      "evidence": []
+    },
+    {
+      "id": "AC-3",
+      "statement": "'미국 뉴스'처럼 나라를 물으면 그 나라 기사를 여러 건 답한다.",
+      "verification": "tests/test_news.py::test_country_question_uses_world_feed",
+      "evidence": []
+    },
+    {
+      "id": "AC-4",
+      "statement": "섹션을 물으면 그 섹션 제목만 나온다(종합 피드가 섞이지 않는다).",
+      "verification": "tests/test_news.py::test_section_only_uses_that_section_feed",
+      "evidence": []
+    }
+  ],
+  "relations": {
+    "parent": null,
+    "depends_on": ["#44"],
+    "blocks": [],
+    "related": ["#39", "#43"]
+  }
+}
