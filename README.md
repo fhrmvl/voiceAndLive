@@ -659,6 +659,9 @@ VAD는 침묵 1초에서 발화를 끊는다(`VT_STREAM_SILENCE_MS`). 연결이 
 .venv/bin/python -m pytest -q          # 단위·API 테스트 (가짜 엔진, 오디오 합성)
 ```
 
+변경을 마치면 `docs/verification-issue-<번호>.md`를 같은 MR에 남긴다. 이슈 계약 파일을
+언제 커밋하는지는 [docs/issue-conventions.md](docs/issue-conventions.md)에 정리했다.
+
 실제 엔진 검증은 `docs/verification-issue-4.md`(파일 전사), `docs/verification-issue-5.md`(실시간),
 `docs/verification-issue-15.md`(엔진 3종·장치 감지·오프라인), `docs/verification-issue-7.md`
 (단어 타임스탬프·경계 보정), `docs/verification-issue-8.md`(다국어·언어 검출),

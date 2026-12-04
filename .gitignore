@@ -10,6 +10,10 @@ dist/
 # MR 본문 임시 파일
 mr-*-body.md
 mr-main-body.md
+votx-mr*-body.md
+
+# 이슈 본문 초안(게시 후에는 이슈 본문이 정본 — docs/issue-conventions.md)
+votx-*-draft.md
 
 # 로컬 HTTPS 실험용 인증서(커밋 금지)
 .certs/
