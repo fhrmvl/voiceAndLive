@@ -1,0 +1,107 @@
+{
+  "schema_version": "1.3.0",
+  "taxonomy_version": "1.0.0",
+  "issue_id": "#39",
+  "title": "[Bug] api: 답변에 중국어·한자·다른 문자권 글자가 섞여 나온다 — 후처리로 막지 않는다",
+  "template_profile": "bug-report",
+  "classification": {
+    "type": "bug",
+    "primary_component": "api",
+    "components": [
+      "api"
+    ],
+    "quality_attributes": [
+      "reliability",
+      "accessibility"
+    ],
+    "rule_id": "TYPE-01",
+    "status": "validated"
+  },
+  "planning": {
+    "priority": "p1",
+    "severity": "major",
+    "risk_level": "low",
+    "phase": null,
+    "release_path": "normal"
+  },
+  "workflow": {
+    "state": "draft",
+    "owner": "agent::VOTX"
+  },
+  "evidence": {
+    "policy": "standard",
+    "required_types": [
+      "command-output"
+    ],
+    "state": "required"
+  },
+  "governance": {
+    "approval_policy": "standard",
+    "change_control": false,
+    "human_decisions": []
+  },
+  "contract_metadata": {
+    "semantic_revision": "r1",
+    "status": "candidate",
+    "predecessor_revision": null,
+    "revision_kind": "baseline",
+    "source_provenance": [
+      "2026-12-01 사용자 실측: '중국어 섞이는 건 이슈로 올려서 후처리로 막아줘'",
+      "실측 답변: '다음 주 월요일에 召开합니다.' — 한국어 문장에 중국어 어휘가 섞임",
+      "qwen2.5:1.5b-instruct가 한국어 지시에도 중국어 어휘를 섞어 내는 사례"
+    ],
+    "stale_bindings": [],
+    "execution_authority_inherited": false
+  },
+  "scope": {
+    "include": [
+      "답변에서 한국어·라틴 문자·숫자·문장부호가 아닌 문자(한자·중국어·일본어 가나 등)를 걷어내는 후처리",
+      "걷어낸 결과가 빈 문장이 되면 그 문장은 답에서 뺌",
+      "화면 표시와 TTS가 같은 정제된 글을 쓰도록 한 곳에서 처리",
+      "회귀 테스트"
+    ],
+    "exclude": [
+      "모델 교체·파인튜닝",
+      "언어 감지 모델 도입",
+      "번역 기능"
+    ]
+  },
+  "acceptance_criteria": [
+    {
+      "id": "AC-1",
+      "statement": "한국어 답변에 섞인 한자·중국어·가나 문자는 걷어내고, 걷어낸 자리는 문장이 자연스럽게 이어진다.",
+      "verification": "단위 테스트 — '다음 주 월요일에 召开합니다.' → '다음 주 월요일에 합니다.' 또는 문장 제거",
+      "evidence": []
+    },
+    {
+      "id": "AC-2",
+      "statement": "정제 결과가 빈 문장이면 답에서 뺀다(빈 문장을 남기지 않는다).",
+      "verification": "단위 테스트",
+      "evidence": []
+    },
+    {
+      "id": "AC-3",
+      "statement": "정제는 화면 표시와 음성 합성 모두에 적용된다.",
+      "verification": "라이브 답변 프레임에서 정제된 글인지 확인",
+      "evidence": []
+    },
+    {
+      "id": "AC-4",
+      "statement": "기존 테스트와 전체 스위트가 통과한다.",
+      "verification": "pytest tests/ -q",
+      "evidence": []
+    }
+  ],
+  "relations": {
+    "parent": null,
+    "depends_on": [
+      "#17",
+      "#32"
+    ],
+    "blocks": [],
+    "related": [
+      "#37",
+      "#38"
+    ]
+  }
+}

@@ -1,0 +1,123 @@
+{
+  "schema_version": "1.3.0",
+  "taxonomy_version": "1.0.0",
+  "issue_id": "#38",
+  "title": "[Feature] api: 회의 근거 모드와 자유 대화 모드를 나눈다",
+  "template_profile": "feature-change",
+  "classification": {
+    "type": "feature",
+    "primary_component": "api",
+    "components": [
+      "api",
+      "ui"
+    ],
+    "quality_attributes": [
+      "accessibility",
+      "reliability"
+    ],
+    "rule_id": "TYPE-02",
+    "status": "validated"
+  },
+  "planning": {
+    "priority": "p1",
+    "severity": "major",
+    "risk_level": "medium",
+    "phase": null,
+    "release_path": "normal"
+  },
+  "workflow": {
+    "state": "done",
+    "owner": "agent::VOTX"
+  },
+  "evidence": {
+    "policy": "standard",
+    "required_types": [
+      "command-output"
+    ],
+    "state": "required"
+  },
+  "governance": {
+    "approval_policy": "standard",
+    "change_control": false,
+    "human_decisions": []
+  },
+  "contract_metadata": {
+    "semantic_revision": "r2",
+    "status": "effective",
+    "predecessor_revision": "r1",
+    "revision_kind": "amendment",
+    "source_provenance": [
+      "MR !42 병합 — feat(api): 회의 근거 모드와 자유 대화 모드를 나눈다 (#38)",
+      "파이프라인 917 success (1d49181)",
+      "docs/verification-issue-38.md",
+      "전체 테스트 506 passed"
+    ],
+    "stale_bindings": [],
+    "execution_authority_inherited": false
+  },
+  "scope": {
+    "include": [
+      "라이브 대화에 모드 선택 추가: '근거' 모드(지금 동작)와 '대화' 모드(자유 대화)",
+      "대화 모드는 세션 전사·회의 근거와 무관하게 모델과 바로 대화한다",
+      "클라이언트가 모드를 보내면 서버가 그 모드로 답한다(hello 또는 ask 프레임의 mode)",
+      "UI에 모드 전환 컨트롤과 현재 모드 표시",
+      "두 모드의 프롬프트·검증 테스트 분리"
+    ],
+    "exclude": [
+      "모델 교체·파인튜닝",
+      "다중 화자 대화 이력의 장기 저장"
+    ]
+  },
+  "acceptance_criteria": [
+    {
+      "id": "AC-1",
+      "statement": "대화 모드에서는 전사 근거가 없어도 모델을 호출해 답한다(지금은 not_found로 막힌다).",
+      "verification": "tests/test_live_modes.py — 근거 없는 세션 + 대화 모드 → model_called=True, status=answered",
+      "evidence": []
+    },
+    {
+      "id": "AC-2",
+      "statement": "근거 모드는 기존 동작을 유지한다: 근거가 없으면 모델을 부르지 않고 not_found를 준다.",
+      "verification": "기존 tests/test_live.py AC-4 테스트가 그대로 통과",
+      "evidence": []
+    },
+    {
+      "id": "AC-3",
+      "statement": "클라이언트가 보낸 mode가 없으면 근거 모드로 동작한다(기존 클라이언트 호환).",
+      "verification": "mode 필드 없는 hello/ask 프레임 테스트",
+      "evidence": []
+    },
+    {
+      "id": "AC-4",
+      "statement": "UI에서 모드를 바꿀 수 있고 현재 모드가 화면에 표시된다.",
+      "verification": "tests/test_live_ui.py + 브라우저 통합 테스트",
+      "evidence": []
+    },
+    {
+      "id": "AC-5",
+      "statement": "대화 모드에서도 지어낸 수치로 답을 오염시키지 않도록 문장 검사는 근거 모드에만 적용한다(대화 모드는 자유 발화를 허용).",
+      "verification": "대화 모드 답변이 근거 검사로 잘리지 않는 테스트",
+      "evidence": []
+    },
+    {
+      "id": "AC-6",
+      "statement": "전체 테스트 스위트가 통과한다.",
+      "verification": "pytest tests/ -q",
+      "evidence": []
+    }
+  ],
+  "relations": {
+    "parent": null,
+    "depends_on": [
+      "#23",
+      "#31",
+      "#37"
+    ],
+    "blocks": [],
+    "related": [
+      "#32",
+      "#35",
+      "#36"
+    ]
+  }
+}

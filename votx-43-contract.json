@@ -1,0 +1,131 @@
+{
+  "schema_version": "1.3.0",
+  "taxonomy_version": "1.0.0",
+  "issue_id": "#43",
+  "title": "[Feature] api: 날씨·일반 지식 질문에 키 없는 웹검색으로 답한다 — 기본 꺼짐",
+  "template_profile": "feature-change",
+  "classification": {
+    "type": "feature",
+    "primary_component": "api",
+    "components": [
+      "api",
+      "model"
+    ],
+    "quality_attributes": [
+      "reliability",
+      "security"
+    ],
+    "rule_id": "TYPE-02",
+    "status": "validated"
+  },
+  "planning": {
+    "priority": "p1",
+    "severity": "major",
+    "risk_level": "medium",
+    "phase": null,
+    "release_path": "normal"
+  },
+  "workflow": {
+    "state": "draft",
+    "owner": "agent::VOTX"
+  },
+  "evidence": {
+    "policy": "standard",
+    "required_types": [
+      "command-output"
+    ],
+    "state": "required"
+  },
+  "governance": {
+    "approval_policy": "standard",
+    "change_control": false,
+    "human_decisions": []
+  },
+  "contract_metadata": {
+    "semantic_revision": "r1",
+    "status": "candidate",
+    "predecessor_revision": null,
+    "revision_kind": "baseline",
+    "source_provenance": [
+      "2026-12-02 사용자 요청: '웹검색도 가능하도록 만들어 줄수 있어?? 왜냐면 날씨를 물어봤더니 모르더라'",
+      "실측: Open-Meteo(키 불필요) 응답 {'current':{'temperature_2m':7.4,'weather_code':2}}",
+      "실측: 한국어 위키백과 API extracts 정상, '서울'은 '서울특별시'로 넣어야 지오코딩이 잡힘",
+      "지금 대화 모드는 근거 없이 로컬 7b만 쓰므로 실시간 사실을 모른다(#38·#41)"
+    ],
+    "stale_bindings": [],
+    "execution_authority_inherited": false
+  },
+  "scope": {
+    "include": [
+      "src/voicetotext/websearch.py : 날씨 의도·지명 추출, Open-Meteo 현재 날씨, 한국어 위키백과 요약, 외부 정보 블록 생성",
+      "config.py : VT_WEB_SEARCH(기본 꺼짐)·VT_WEB_SEARCH_TIMEOUT(기본 3초)·VT_WEB_SEARCH_PLACE(기본 서울)",
+      "live.py chat()에서만 사용 — 회의 근거 모드는 웹검색을 쓰지 않는다",
+      "검색 실패·시간 초과·결과 없음은 조용히 넘기고 모델 단독 답으로 폴백",
+      "답변에 출처(Open-Meteo·한국어 위키백과)를 남긴다",
+      "README.md·docs/guide.md에 켜는 법과 밖으로 나가는 것(검색어만) 명시",
+      "tests/test_websearch.py"
+    ],
+    "exclude": [
+      "유료 검색 API(Google·Bing·Tavily·Serper)와 키 발급 요구",
+      "검색엔진 결과 페이지 스크래핑",
+      "실시간 뉴스 전문 검색(위키백과 요약으로 대체)",
+      "GPS·위치 권한",
+      "검색 결과 캐시·DB 저장",
+      "기본값을 켬으로 두는 것"
+    ]
+  },
+  "acceptance_criteria": [
+    {
+      "id": "AC-1",
+      "statement": "VT_WEB_SEARCH가 꺼져 있으면(기본) 외부로 나가는 요청이 0건이고 동작은 지금과 같다.",
+      "verification": "tests/test_websearch.py::test_chat_off_sends_no_search_and_no_web_system",
+      "evidence": []
+    },
+    {
+      "id": "AC-2",
+      "statement": "날씨 질문에 현재 기온·날씨를 숫자와 함께 답하고 출처(Open-Meteo)를 남긴다.",
+      "verification": "tests/test_websearch.py::test_lookup_formats_weather_as_numbers",
+      "evidence": []
+    },
+    {
+      "id": "AC-3",
+      "statement": "지명이 없는 날씨 질문은 설정된 기본 위치로 조회한다.",
+      "verification": "tests/test_websearch.py::test_weather_without_place_uses_default",
+      "evidence": []
+    },
+    {
+      "id": "AC-4",
+      "statement": "일반 지식 질문은 위키백과 요약을 근거로 답하고 출처를 남긴다.",
+      "verification": "tests/test_websearch.py::test_lookup_skips_wiki_for_small_talk",
+      "evidence": []
+    },
+    {
+      "id": "AC-5",
+      "statement": "검색이 실패·시간 초과하면 답이 깨지지 않고 모델 단독 답으로 돌아가며 로그를 남긴다.",
+      "verification": "tests/test_websearch.py::test_lookup_is_offline_when_both_sources_fail",
+      "evidence": []
+    },
+    {
+      "id": "AC-6",
+      "statement": "검색어 외의 것(오디오·전사문 전문·회의 내용)은 외부로 나가지 않는다.",
+      "verification": "tests/test_websearch.py::test_chat_on_puts_web_block_in_system_and_reports_sources",
+      "evidence": []
+    },
+    {
+      "id": "AC-7",
+      "statement": "회의 근거 모드는 웹검색을 쓰지 않는다.",
+      "verification": "tests/test_websearch.py::test_evidence_mode_never_searches",
+      "evidence": []
+    }
+  ],
+  "relations": {
+    "parent": null,
+    "depends_on": [
+      "#38"
+    ],
+    "blocks": [],
+    "related": [
+      "#41"
+    ]
+  }
+}

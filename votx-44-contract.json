@@ -1,0 +1,150 @@
+{
+  "schema_version": "1.3.0",
+  "taxonomy_version": "1.0.0",
+  "issue_id": "#44",
+  "title": "[Feature] api: 환율·주가·뉴스도 지금 값으로 답한다 — 키 없는 공개 데이터",
+  "template_profile": "feature-change",
+  "classification": {
+    "type": "feature",
+    "primary_component": "api",
+    "components": [
+      "api",
+      "model"
+    ],
+    "quality_attributes": [
+      "reliability",
+      "security"
+    ],
+    "rule_id": "TYPE-02",
+    "status": "validated"
+  },
+  "planning": {
+    "priority": "p1",
+    "severity": "major",
+    "risk_level": "medium",
+    "phase": null,
+    "release_path": "normal"
+  },
+  "workflow": {
+    "state": "draft",
+    "owner": "agent::VOTX"
+  },
+  "evidence": {
+    "policy": "standard",
+    "required_types": [
+      "command-output"
+    ],
+    "state": "required"
+  },
+  "governance": {
+    "approval_policy": "standard",
+    "change_control": false,
+    "human_decisions": []
+  },
+  "contract_metadata": {
+    "semantic_revision": "r1",
+    "status": "candidate",
+    "predecessor_revision": null,
+    "revision_kind": "baseline",
+    "source_provenance": [
+      "2026-12-02 사용자 요청: '네이버나 다음 같은곳에서 검색해 올수 있을것 같은데?'",
+      "2026-12-02 사용자 요청: '뉴스도 꼭 우리나라꺼만 아니여도되 미국 뉴스들도 많잔아.'",
+      "실측: search.naver.com·search.daum.net robots.txt = Disallow: / (RAG 금지 문구 포함), 자동 요청에 캡차",
+      "실측: polling.finance.naver.com robots.txt 404, 005930 → 194,500원 / KOSPI 5,340.20 / .IXIC 24,800.05",
+      "실측: open.er-api.com → 1 USD = 1,327.18 KRW, api.frankfurter.app 대체 가능",
+      "실측: 연합뉴스 RSS 세계 피드 120건 중 미국 관련 26건, BBC 코리아 RSS 정상",
+      "실측: 7b에 영어 헤드라인을 주면 중국어로 답한다('오늘的世界新闻来了')"
+    ],
+    "stale_bindings": [],
+    "execution_authority_inherited": false
+  },
+  "scope": {
+    "include": [
+      "src/voicetotext/fetch.py : 외부 GET 공통(실패는 None, 로그에 주소·검색어를 남기지 않음)",
+      "src/voicetotext/market.py : 환율(open.er-api → frankfurter 대체), 주가·지수(네이버 금융 폴링 JSON), 문장 생성",
+      "src/voicetotext/news.py : 연합뉴스 섹션 RSS + BBC 코리아, 섹션·나라 고르기, 한자→한글, 제목→문장",
+      "websearch.py direct_answer() : 시세·뉴스는 모델을 거치지 않고 데이터로 바로 답한다",
+      "live.py chat()에서 direct_answer를 먼저 보고, 없으면 지금처럼 검색 블록 + 모델",
+      "VT_WEB_SEARCH 뒤에 둔다(기본 꺼짐). 회의 근거 모드는 시세·뉴스도 답하지 않는다",
+      "tests/test_market.py · tests/test_news.py · tests/test_live_modes.py 추가",
+      "README.md · docs/guide.md · docs/verification-issue-44.md"
+    ],
+    "exclude": [
+      "네이버·다음 **검색 페이지** 긁기(robots.txt Disallow + RAG 금지 문구 + 캡차)",
+      "finance.naver.com·m.stock.naver.com (Disallow: /)",
+      "Yahoo Finance API(Disallow: /)",
+      "구글 뉴스 RSS(/rss 비허용)",
+      "영어 뉴스 피드(BBC World·NPR·NYT — 중국어 혼입)",
+      "유료·키 필요 API",
+      "기사 본문 수집",
+      "기기 위치(GPS) 사용",
+      "목록에 없는 종목의 이름→코드 자동 조회"
+    ]
+  },
+  "acceptance_criteria": [
+    {
+      "id": "AC-1",
+      "statement": "환율 질문에 숫자와 기준 시각을 답하고 출처를 남긴다.",
+      "verification": "tests/test_market.py::test_fx_sentence_keeps_the_api_number",
+      "evidence": []
+    },
+    {
+      "id": "AC-2",
+      "statement": "주가·지수 질문에 값과 등락을 답하고, 장 마감 뒤면 그렇다고 밝힌다.",
+      "verification": "tests/test_market.py::test_stock_sentence_marks_closed_market",
+      "evidence": []
+    },
+    {
+      "id": "AC-3",
+      "statement": "목록에 없는 종목은 지어내지 않고 답하지 않는다.",
+      "verification": "tests/test_market.py::test_unknown_symbol_is_not_guessed_in_a_sentence",
+      "evidence": []
+    },
+    {
+      "id": "AC-4",
+      "statement": "뉴스 질문에 최근 헤드라인을 문장으로 답하고, 섹션·나라를 물으면 그것만 고른다.",
+      "verification": "tests/test_news.py::test_section_only_uses_that_section_feed",
+      "evidence": []
+    },
+    {
+      "id": "AC-5",
+      "statement": "시세·뉴스 답에는 모델을 부르지 않는다(숫자·제목이 그대로 나간다).",
+      "verification": "tests/test_live_modes.py::test_chat_mode_answers_market_questions_without_the_model",
+      "evidence": []
+    },
+    {
+      "id": "AC-6",
+      "statement": "회의 근거 모드에서는 시세·뉴스도 답하지 않는다.",
+      "verification": "tests/test_live_modes.py::test_direct_answer_is_not_used_in_evidence_mode",
+      "evidence": []
+    },
+    {
+      "id": "AC-7",
+      "statement": "외부 요청이 실패하면 답이 깨지지 않고 모델 대화로 돌아간다.",
+      "verification": "tests/test_live_modes.py::test_direct_answer_failure_falls_back_to_the_model",
+      "evidence": []
+    },
+    {
+      "id": "AC-8",
+      "statement": "VT_WEB_SEARCH가 꺼져 있으면 시세·뉴스 요청도 나가지 않는다.",
+      "verification": "tests/test_live_modes.py::test_direct_answer_is_off_when_web_search_is_off",
+      "evidence": []
+    },
+    {
+      "id": "AC-9",
+      "statement": "외부 요청 실패 로그에 주소·검색어를 남기지 않는다.",
+      "verification": "tests/test_fetch.py::test_failure_returns_none_and_logs_no_url",
+      "evidence": []
+    }
+  ],
+  "relations": {
+    "parent": null,
+    "depends_on": [
+      "#43"
+    ],
+    "blocks": [],
+    "related": [
+      "#39"
+    ]
+  }
+}

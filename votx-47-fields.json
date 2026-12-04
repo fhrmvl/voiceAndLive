@@ -1,0 +1,10 @@
+{
+  "issue_type": "feature",
+  "fields": {
+    "problem": "자유대화(챗) 모드에서 마이크가 들은 **모든 목소리**가 전사되고, 그 전사가 곧 질문이 된다. 옆 사람이 한마디 말하면 그 말이 내 질문에 붙거나(실측: '경제 뉴스 알려줘' 후 옆 사람 '아 맞다' → 질문이 '경제 뉴스 알려줘 아 맞다'가 된다) 아예 옆 사람의 말이 질문이 된다. 화자를 구분하는 장치가 라이브 경로에 없기 때문이다.\n\n근본은 두 가지다. (1) 자동 질문이 세션 전체 전사(`session.transcript()`)를 질문으로 삼는다 — api.py 1296행. (2) 발화가 질문인지 아닌지 보지 않고 침묵만 되면 전부 질문으로 만든다.",
+    "expected_outcome": "\"경제 뉴스 알려줘\"라고 말하면 그 한 문장이 질문이 된다. 옆 사람이 '아 맞다'라고 더 말해도 '경제 뉴스 알려줘 아 맞다'가 질문이 되지 않는다. 옆 사람의 말이 질문도 아니고 시세·뉴스 질문도 아니면 자동 질문이 안 된다(전사만 남는다). '삼성전자 주가'처럼 말끝이 '~해?'가 아니어도 시세·뉴스로 답할 수 있는 발화는 질문으로 된다.\n\nGPT·제미나이 수준(나에게 말한 것인지 판별)까지는 아니다. 그다음 단계는 목소리 등록(본인 필터)으로 따로 이슈를 만든다.",
+    "included_scope": "- `src/voicetotext/ask_gate.py`(신규) — 발화에 질문 형식이 있는지를 규칙으로 본다(물음어·존칭말마·의문어미: 어, 아, 해줘, 해, 뭐, 뭔, 얼마, 어디, 누구, 언제, 왜, 어느). 시세·뉴스 직접 답(#44)이 가능한 발화도 질문으로 인정한다.\n- `api.py` 자동 질문(`maybe_auto_ask`) — 질문 게이트를 거치지 않으면 자동 질문을 만들지 않는다. 질문 문장은 세션 전체 전사가 아니라 **마지막 확정 발화**(segment)로 만든다. chat_history는 그대로 유지한다.\n- `tests/test_auto_ask.py` — 게이트·마지막 발화 시험.\n- `README.md`·`docs/guide.md`·`docs/verification-issue-47.md`.",
+    "excluded_scope": "- 본인 목소리 등록·실시간 화자 분리(다음 이슈, ECAPA — 사용자가 결정 대기)\n- 회의 근거 모드의 질문(#23) — 근거를 찾는 일이라 게이트를 붙이지 않는다\n- 명시적 ask(JSON 프레임) — 사용자가 직접 보낸 것이므로 게이트를 거치지 않는다\n- 노이즈 서프레션·에코 제거(이미 barge-in이 있다)",
+    "acceptance_criteria": "- [ ] AC-1 질문 형식이 없는 발화('아 맞다', '그래서 이거')는 자동 질문이 되지 않는다 — `tests/test_auto_ask.py::test_non_question_utterance_is_not_asked`\n- [ ] AC-2 질문 형식이 있는 발화('경제 뉴스 알려줘', '이거 뭐야?')는 지금처럼 자동 질문이 된다 — `tests/test_auto_ask.py::test_question_markers_are_asked` + 기존 AC-1~3 회귀\n- [ ] AC-3 질문 형식이 없어도 '삼성전자 주가'처럼 직접 답(#44)이 가능한 발화는 자동 질문이 된다 — `tests/test_auto_ask.py::test_direct_answerable_utterance_is_asked`\n- [ ] AC-4 자동 질문 문장은 마지막 확정 발화다. 앞 전사가 붙지 않는다 — `tests/test_auto_ask.py::test_auto_ask_uses_last_utterance_only`\n- [ ] AC-5 회의 근거 모드와 명시적 ask는 게이트를 거치지 않는다(기존 동작 유지) — `tests/test_auto_ask.py::test_evidence_mode_and_explicit_ask_skip_gate`"
+  }
+}

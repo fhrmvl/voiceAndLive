@@ -1,0 +1,98 @@
+{
+  "schema_version": "1.3.0",
+  "taxonomy_version": "1.0.0",
+  "issue_id": "#47",
+  "title": "[Feature] api: 자유대화에서 내게 말한 질문만 답한다 — 질문 게이트와 마지막 발화만 질문으로",
+  "template_profile": "feature-change",
+  "classification": {
+    "type": "feature",
+    "primary_component": "api",
+    "components": ["api"],
+    "quality_attributes": ["reliability", "accessibility"],
+    "rule_id": "TYPE-02",
+    "status": "validated"
+  },
+  "planning": {
+    "priority": "p1",
+    "severity": "major",
+    "risk_level": "medium",
+    "phase": null,
+    "release_path": "normal"
+  },
+  "workflow": {"state": "draft", "owner": "agent::VOTX"},
+  "evidence": {
+    "policy": "standard",
+    "required_types": ["command-output"],
+    "state": "required"
+  },
+  "governance": {
+    "approval_policy": "standard",
+    "change_control": false,
+    "human_decisions": []
+  },
+  "contract_metadata": {
+    "semantic_revision": "r1",
+    "status": "candidate",
+    "predecessor_revision": null,
+    "revision_kind": "baseline",
+    "source_provenance": [
+      "2026-12-02 사용자 테스트: '자유대화에서도 여러 사람의 말을 다 듣는 거야? 옆사람 말도 들어가니 끝맺음이 잘 안 돼'",
+      "코드 확인: 자유대화 자동 질문은 session.transcript()(세션 전체 전사)를 질문으로 삼는다(api.py 1296행). 옆 사람이 한마디만 더 하면 내 질문에 옆 사람 말이 붙은 문장이 질문이 된다",
+      "VAD(Silero/에너지)는 소리 유무만 보고 화자를 구분하지 않는다. 라이브 경로에는 화자 분리(diarize.py)가 붙어 있지 않다"
+    ],
+    "stale_bindings": [],
+    "execution_authority_inherited": false
+  },
+  "scope": {
+    "include": [
+      "질문 게이트 — 발화에 질문 형식이 없으면(어·아·해줘·뭐·얼마·어디·누구…) 자동 질문으로 만들지 않고 전사만 둔다(규칙, 모델을 쓰지 않는다)",
+      "질문 형식이 없어도 시세·뉴스·날씨 직접 답(#44)이 가능한 발화는 질문으로 만든다(예: '삼성전자 주가')",
+      "자동 질문 문장을 세션 전체 전사가 아니라 **마지막 확정 발화**로만 만든다(컨텍스트는 chat_history로 이미 간다)",
+      "회귀 테스트"
+    ],
+    "exclude": [
+      "본인 목소리 등록·실시간 화자 분리(다음 이슈 — ECAPA로 갈지 사용자 판단 대기)",
+      "회의 근거 모드의 질문 처리(#23)는 그대로 둔다",
+      "명시적 ask 프레임(JSON)은 게이트를 거치지 않는다",
+      "음성 자체의 잡음 제거(노이즈 서프레션)"
+    ]
+  },
+  "acceptance_criteria": [
+    {
+      "id": "AC-1",
+      "statement": "질문 형식이 없는 발화는 자동 질문이 되지 않는다(전사만 남는다).",
+      "verification": "tests/test_auto_ask.py::test_non_question_utterance_is_not_asked",
+      "evidence": []
+    },
+    {
+      "id": "AC-2",
+      "statement": "질문 형식이 있는 발화(어·아·해줘·뭐…)는 지금처럼 자동 질문이 된다.",
+      "verification": "tests/test_auto_ask.py (기존 AC-1~3) + test_auto_ask.py::test_question_markers_are_asked",
+      "evidence": []
+    },
+    {
+      "id": "AC-3",
+      "statement": "질문 형식이 없어도 '삼성전자 주가'처럼 직접 답(#44)이 가능한 발화는 자동 질문이 된다.",
+      "verification": "tests/test_auto_ask.py::test_direct_answerable_utterance_is_asked",
+      "evidence": []
+    },
+    {
+      "id": "AC-4",
+      "statement": "자동 질문 문장은 세션 전체 전사가 아니라 마지막 확정 발화다. '경제 뉴스 알려줘' 한 뒤 옆 사람이 '아 맞다'를 말하면 질문이 '경제 뉴스 알려줘 아 맞다'가 되지 않는다.",
+      "verification": "tests/test_auto_ask.py::test_auto_ask_uses_last_utterance_only",
+      "evidence": []
+    },
+    {
+      "id": "AC-5",
+      "statement": "회의 근거 모드와 명시적 ask(JSON)는 게이트를 거치지 않는다(기존 동작 유지).",
+      "verification": "tests/test_auto_ask.py::test_evidence_mode_and_explicit_ask_skip_gate",
+      "evidence": []
+    }
+  ],
+  "relations": {
+    "parent": null,
+    "depends_on": ["#44"],
+    "blocks": [],
+    "related": ["#31", "#38"]
+  }
+}

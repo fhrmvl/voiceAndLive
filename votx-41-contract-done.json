@@ -1,0 +1,139 @@
+{
+  "schema_version": "1.3.0",
+  "taxonomy_version": "1.0.0",
+  "issue_id": "#41",
+  "title": "[Bug] api: 자유 대화 모드가 정제 게이트를 안 거쳐 중국어가 화면에 뜨고, 근거 모드가 질문을 메아리한다",
+  "template_profile": "bug-report",
+  "classification": {
+    "type": "bug",
+    "primary_component": "api",
+    "components": [
+      "api"
+    ],
+    "quality_attributes": [
+      "reliability",
+      "accessibility"
+    ],
+    "rule_id": "TYPE-01",
+    "status": "validated"
+  },
+  "planning": {
+    "priority": "p1",
+    "severity": "major",
+    "risk_level": "low",
+    "phase": null,
+    "release_path": "normal"
+  },
+  "workflow": {
+    "state": "done",
+    "owner": "agent::VOTX"
+  },
+  "evidence": {
+    "policy": "standard",
+    "required_types": [
+      "command-output"
+    ],
+    "state": "required"
+  },
+  "governance": {
+    "approval_policy": "standard",
+    "change_control": false,
+    "human_decisions": []
+  },
+  "contract_metadata": {
+    "semantic_revision": "r2",
+    "status": "effective",
+    "predecessor_revision": "r1",
+    "revision_kind": "amendment",
+    "source_provenance": [
+      "2026-12-01 사용자 요청: '사용자가 말하는거에 정상적으로 대답해 주는지도 확인해줘'",
+      "실제 음성 종단 실측(say -v Yuna → 16kHz PCM → /ws): 자유 대화 답변 화면에 '谢谢！'가 그대로 노출",
+      "같은 실측에서 근거 모드 답변이 '오늘 기분이 어떠세요?' 질문을 그대로 메아리",
+      "7b 모델 실측: 9회 중 3회 중국어만 응답해 답이 빈 값이 됨",
+      "MR !47 병합 : 46913a3594a8eee264631dc26a1e3a036c80d5ab"
+    ],
+    "stale_bindings": [],
+    "execution_authority_inherited": false
+  },
+  "scope": {
+    "include": [
+      "자유 대화 모드 답변도 문장 게이트(다른 문자권 글자 문장 제거)를 거치게 함",
+      "한중일 문장부호(。！？) 뒤에서 문장을 자르도록 분리 규칙 보강",
+      "근거 모드에서 질문 자신을 근거 후보에서 제외",
+      "근거 모드 프롬프트에 '질문을 답으로 베끼지 않는다' 지시",
+      "대화 모드에서 외국 문자만 나온 답은 1회 재시도(두 번째만 temperature 1)",
+      "대화 모드 시스템/프롬프트 개선(한국어 전용·영어/지시문 혼입 방지)",
+      "회귀 테스트"
+    ],
+    "exclude": [
+      "모델 교체·파인튜닝",
+      "ASR 모델 교체",
+      "VAD 무음 패딩 정책 변경",
+      "번역 기능"
+    ]
+  },
+  "acceptance_criteria": [
+    {
+      "id": "AC-1",
+      "statement": "자유 대화 모드 답변에서도 다른 문자권 글자가 섞인 문장은 화면과 음성에 남지 않는다.",
+      "verification": "단위 테스트 — '안녕하세요. 오늘은 괜찮아요. 谢谢！내일 봐요.' → '안녕하세요. 오늘은 괜찮아요. 내일 봐요.'",
+      "evidence": [
+        "tests/test_live_modes.py::test_chat_mode_drops_sentences_with_foreign_script"
+      ]
+    },
+    {
+      "id": "AC-2",
+      "statement": "한중일 문장부호로 끝난 문장은 뒤에 공백이 없어도 분리되어, 멀쩡한 뒷문장이 함께 버려지지 않는다.",
+      "verification": "단위 테스트",
+      "evidence": [
+        "tests/test_live_modes.py::test_chat_mode_drops_sentences_with_foreign_script"
+      ]
+    },
+    {
+      "id": "AC-3",
+      "statement": "근거 모드는 질문 자신을 근거로 쓰지 않는다(질문뿐인 세션은 예외).",
+      "verification": "단위 테스트 — pick_evidence",
+      "evidence": [
+        "tests/test_live_modes.py::test_evidence_drops_question_itself_from_evidence",
+        "tests/test_live_modes.py::test_evidence_falls_back_when_question_is_the_only_segment"
+      ]
+    },
+    {
+      "id": "AC-4",
+      "statement": "대화 모드에서 모델이 외국 문자만 뱉으면 1회 재시도하고, 두 번 모두 실패하면 빈 답 대신 실패를 알린다.",
+      "verification": "단위 테스트 — 재시도 온도 0 → 1.0, 두 번 실패 시 AskRejected",
+      "evidence": [
+        "tests/test_live_modes.py::test_chat_mode_retries_when_model_replies_in_foreign_script_only",
+        "tests/test_live_modes.py::test_chat_mode_fails_after_two_foreign_only_replies"
+      ]
+    },
+    {
+      "id": "AC-5",
+      "statement": "실제 음성 종단(음성 → 전사 → 답변 → 문장 TTS)에서 대화·근거 두 모드가 정상 동작한다.",
+      "verification": "say 음성 → /ws 전송 실측",
+      "evidence": [
+        "docs/verification-issue-41.md — 실제 음성 종단 실측(대화 2건, 근거 1건)"
+      ]
+    },
+    {
+      "id": "AC-6",
+      "statement": "기존 테스트와 전체 스위트가 통과한다.",
+      "verification": "pytest tests/ -q",
+      "evidence": [
+        "519 passed in 73.23s"
+      ]
+    }
+  ],
+  "relations": {
+    "parent": null,
+    "depends_on": [
+      "#38",
+      "#39",
+      "#40"
+    ],
+    "blocks": [],
+    "related": [
+      "#37"
+    ]
+  }
+}
