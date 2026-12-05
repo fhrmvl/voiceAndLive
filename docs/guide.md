@@ -47,10 +47,11 @@ ffmpeg은 **꼭 필요합니다**. 형식 변환·길이 확인·구간 나누�
 
 ## 3. 설치
 
-작업 폴더에서 아래를 그대로 실행합니다.
+작업 폴더에서 아래를 그대로 실행합니다. 먼저 소스를 받습니다.
 
 ```bash
-cd /Users/kyeongdae/voicetotext/voicetotext
+git clone https://github.com/fhrmvl/voiceAndLive.git
+cd voiceAndLive
 
 python3.11 -m venv .venv
 .venv/bin/pip install -e '.[whisper,vad,diarize,dev]'
