@@ -9,7 +9,7 @@
     "source_revision": "8acf98593d7b71932f659c9019c73a45cf5b85c9"
   },
   "gitlab": {
-    "project": "root/voicetotext"
+    "project": "fhrmvl/voiceAndLive"
   },
   "files": {
     ".gitlab/issue-label-projection.yaml": {
@@ -125,7 +125,7 @@
       "version": "1.0.0",
       "mode": "copy-into-existing-target",
       "target": {
-        "repository_identity": "root/voicetotext",
+        "repository_identity": "fhrmvl/voiceAndLive",
         "initial_revision": "d351b4215662e198126cf89be2ce279d9ac8ec60"
       },
       "template": {
